@@ -1,0 +1,80 @@
+#
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+#    http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+
+# Staging overrides for the artha-infra deployment (artha-stg-aps1-eks, namespace "superset").
+#
+# Do not put database.password or extraSecretEnv.SUPERSET_SECRET_KEY in this file — pass them at
+# deploy time instead, e.g.:
+#
+#   helm upgrade --install superset ./helm/superset \
+#     -n superset --create-namespace \
+#     -f helm/superset/values-stg.yaml \
+#     --set image.tag=stg-<sha> \
+#     --set database.password="$AURORA_MASTER_PASSWORD" \
+#     --set extraSecretEnv.SUPERSET_SECRET_KEY="$(openssl rand -base64 42)"
+#
+# image.tag is intentionally left unset here — CI/the deployer supplies the built image tag.
+image:
+  repository: 762233754445.dkr.ecr.ap-south-1.amazonaws.com/artha-stg-aps1-superset
+
+# Skip the bundled PVC-backed Postgres subchart — Superset's metadata database lives on the
+# shared prod Aurora PostgreSQL Serverless v2 cluster (same cluster Keycloak uses), reached over
+# the existing stg->prod VPC peering. See artha-infra environments/prod/main.tf
+# (null_resource.superset_database) and environments/stg/main.tf (aws_security_group_rule.
+# prod_aurora_from_stg) for how that connectivity is provisioned.
+postgresql:
+  enabled: false
+
+database:
+  # terraform output aurora_cluster_endpoint (environments/prod)
+  host: artha-prod-aps1-aurora.cluster-c3s00kkeqp20.ap-south-1.rds.amazonaws.com
+  port: 5432
+  user: arthaadmin
+  # password: supplied via --set at deploy time — see note above
+  name: superset
+  ssl:
+    enabled: true
+    mode: require
+
+# Keep the bundled Redis subchart, in-cluster — staging cache/Celery broker, no ElastiCache needed.
+redis:
+  enabled: true
+
+ingress:
+  enabled: true
+  ingressClassName: alb
+  # ALB Ingress Controller treats pathType ImplementationSpecific + path "/" as an *exact* match
+  # only (path-pattern condition literally "/"), not a wildcard — every other path (e.g. /login/,
+  # /welcome/, /static/*) then falls through to ALB's default 404 fixed-response. Prefix here
+  # makes the controller emit a proper "/*" path-pattern.
+  pathType: Prefix
+  hosts:
+    - superset-stg.arthatest.xyz
+  annotations:
+    alb.ingress.kubernetes.io/scheme: internet-facing
+    alb.ingress.kubernetes.io/target-type: ip
+    # *.arthatest.xyz wildcard cert, already in use by 4 other stg ALBs (arthaai, fundflow,
+    # fundflow-keycloak, observability) — not Terraform-managed in artha-infra as of this writing.
+    alb.ingress.kubernetes.io/certificate-arn: arn:aws:acm:ap-south-1:762233754445:certificate/1eb2ccd7-cc2f-4fae-98b4-fc3ac6d06bf7
+    alb.ingress.kubernetes.io/listen-ports: '[{"HTTPS":443}]'
+    alb.ingress.kubernetes.io/ssl-redirect: "443"
+    # Superset's "/" redirects (302) to /login/ when unauthenticated, which ALB's default
+    # health check (expects 200) treats as unhealthy. /health is the same endpoint the pod's
+    # own readiness/liveness probes already use successfully.
+    alb.ingress.kubernetes.io/healthcheck-path: /health
+
+# extraSecretEnv.SUPERSET_SECRET_KEY: supplied via --set at deploy time — see note above

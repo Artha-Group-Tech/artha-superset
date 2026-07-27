@@ -142,3 +142,8 @@ PROJECT.md
 oxc-custom-build/
 *.code-workspace
 *.duckdb
+
+# OpenMemory - IDE/Assistant specific rules
+.cursor/rules/openmemory.mdc
+CLAUDE.md
+AGENTS.md

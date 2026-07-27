@@ -1,0 +1,160 @@
+name: Build & Deploy Superset to AWS (Staging)
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: superset-staging-release
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ap-south-1
+  ECR_SUPERSET: 762233754445.dkr.ecr.ap-south-1.amazonaws.com/artha-stg-aps1-superset
+  EKS_CLUSTER: artha-stg-aps1-eks
+  K8S_NAMESPACE: superset
+  APP_HOST: superset-stg.arthatest.xyz
+  # TARGET_NODES matches artha-infra environments/stg/main.tf's node_max_size (3) — the shared
+  # stg cluster hits its pod-count/CPU ceiling at 2 nodes once Superset is added alongside the
+  # other services already running there.
+  TARGET_NODES: 3
+
+jobs:
+  build-superset:
+    name: Build Superset (stg)
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Login to Amazon ECR
+        uses: aws-actions/amazon-ecr-login@v2
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Build and push Superset image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: lean-postgres
+          platforms: linux/arm64
+          push: true
+          tags: |
+            ${{ env.ECR_SUPERSET }}:${{ github.sha }}
+            ${{ env.ECR_SUPERSET }}:latest
+          cache-from: type=registry,ref=${{ env.ECR_SUPERSET }}:cache
+          cache-to: type=registry,ref=${{ env.ECR_SUPERSET }}:cache,mode=max
+
+  deploy-aws:
+    name: Deploy to EKS (stg)
+    runs-on: ubuntu-latest
+    needs: build-superset
+    environment: staging
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Login to Amazon ECR
+        uses: aws-actions/amazon-ecr-login@v2
+      - name: Get EKS credentials
+        run: aws eks update-kubeconfig --name "$EKS_CLUSTER" --region "$AWS_REGION"
+      - name: Ensure EKS nodes are available
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! NODE_GROUP=$(aws eks list-nodegroups --cluster-name "$EKS_CLUSTER" --region "$AWS_REGION" --query 'nodegroups[0]' --output text 2>/tmp/eks-list-nodegroups.err); then
+            echo "Warning: unable to list nodegroups for $EKS_CLUSTER. Skipping workflow-managed nodegroup scaling."
+            cat /tmp/eks-list-nodegroups.err || true
+            kubectl get nodes || true
+            exit 0
+          fi
+
+          if [ -z "$NODE_GROUP" ] || [ "$NODE_GROUP" = "None" ]; then
+            echo "Warning: no managed nodegroup found for $EKS_CLUSTER. Skipping workflow-managed nodegroup scaling."
+            kubectl get nodes || true
+            exit 0
+          fi
+
+          if ! DESIRED=$(aws eks describe-nodegroup \
+            --cluster-name "$EKS_CLUSTER" \
+            --nodegroup-name "$NODE_GROUP" \
+            --region "$AWS_REGION" \
+            --query 'nodegroup.scalingConfig.desiredSize' \
+            --output text 2>/tmp/eks-describe-nodegroup.err); then
+            echo "Warning: unable to describe nodegroup $NODE_GROUP. Skipping workflow-managed nodegroup scaling."
+            cat /tmp/eks-describe-nodegroup.err || true
+            kubectl get nodes || true
+            exit 0
+          fi
+
+          if [ "$DESIRED" -lt "$TARGET_NODES" ]; then
+            if aws eks update-nodegroup-config \
+              --cluster-name "$EKS_CLUSTER" \
+              --nodegroup-name "$NODE_GROUP" \
+              --region "$AWS_REGION" \
+              --scaling-config minSize=0,maxSize=3,desiredSize=$TARGET_NODES 2>/tmp/eks-update-nodegroup.err; then
+              echo "Node group scaling initiated. Waiting for nodes to register..."
+              for attempt in $(seq 1 30); do
+                NODE_COUNT=$(kubectl get nodes --no-headers 2>/dev/null | wc -l | tr -d ' ')
+                if [ "${NODE_COUNT:-0}" -gt 0 ]; then
+                  echo "  $NODE_COUNT node(s) registered after $attempt attempts."
+                  break
+                fi
+                echo "  No nodes yet (attempt $attempt/30), sleeping 10s..."
+                sleep 10
+              done
+              kubectl wait nodes --all --for=condition=Ready --timeout=300s
+            else
+              echo "Warning: unable to scale nodegroup $NODE_GROUP. Continuing deploy without workflow-managed nodegroup scaling."
+              cat /tmp/eks-update-nodegroup.err || true
+              kubectl get nodes || true
+            fi
+          else
+            kubectl get nodes || true
+          fi
+      - name: Set up Helm
+        uses: azure/setup-helm@v4
+      - name: Build chart dependencies
+        run: helm dependency build ./helm/superset
+      - name: Validate required secrets
+        shell: bash
+        env:
+          AURORA_MASTER_PASSWORD: ${{ secrets.AURORA_MASTER_PASSWORD_STG }}
+          SUPERSET_SECRET_KEY: ${{ secrets.SUPERSET_SECRET_KEY_STG }}
+        run: |
+          set -euo pipefail
+          missing=()
+          [ -z "${AURORA_MASTER_PASSWORD:-}" ] && missing+=("AURORA_MASTER_PASSWORD_STG")
+          [ -z "${SUPERSET_SECRET_KEY:-}" ] && missing+=("SUPERSET_SECRET_KEY_STG")
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "Missing required GitHub environment secrets for staging deploy: ${missing[*]}" >&2
+            exit 1
+          fi
+      - name: Deploy Superset (Helm)
+        env:
+          AURORA_MASTER_PASSWORD: ${{ secrets.AURORA_MASTER_PASSWORD_STG }}
+          SUPERSET_SECRET_KEY: ${{ secrets.SUPERSET_SECRET_KEY_STG }}
+        run: |
+          helm upgrade --install superset ./helm/superset \
+            -n "$K8S_NAMESPACE" --create-namespace \
+            -f helm/superset/values-stg.yaml \
+            --set image.tag="${{ github.sha }}" \
+            --set database.password="$AURORA_MASTER_PASSWORD" \
+            --set extraSecretEnv.SUPERSET_SECRET_KEY="$SUPERSET_SECRET_KEY" \
+            --wait --timeout 8m
+      - name: Deployment summary
+        run: |
+          echo "Deployed SHA ${{ github.sha }} to $EKS_CLUSTER ($K8S_NAMESPACE)"
+          kubectl get pods -n "$K8S_NAMESPACE"
+          kubectl get ingress -n "$K8S_NAMESPACE"
+          echo "URL: https://$APP_HOST"

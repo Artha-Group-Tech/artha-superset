@@ -292,3 +292,13 @@ USER root
 RUN uv pip install .[duckdb]
 USER superset
 CMD ["/app/docker/entrypoints/docker-ci.sh"]
+
+######################################################################
+# Artha lean+postgres image - lean + psycopg2 driver for our own
+# Aurora PostgreSQL-backed deployments (stg/prod CI, see
+# .github/workflows/deploy-stg.yml and deploy-prod.yml)
+######################################################################
+FROM lean AS lean-postgres
+USER root
+RUN uv pip install .[postgres]
+USER superset
