@@ -294,11 +294,39 @@ USER superset
 CMD ["/app/docker/entrypoints/docker-ci.sh"]
 
 ######################################################################
-# Artha lean+postgres image - lean + psycopg2 driver for our own
-# Aurora PostgreSQL-backed deployments (stg/prod CI, see
-# .github/workflows/deploy-stg.yml and deploy-prod.yml)
+# Artha lean+drivers image - lean + our own DB drivers: psycopg2 for the
+# Aurora PostgreSQL metadata DB, pymongosql for DocumentDB data sources
+# (stg/prod CI, see .github/workflows/deploy-stg.yml and deploy-prod.yml)
 ######################################################################
-FROM lean AS lean-postgres
+FROM lean AS lean-artha
 USER root
 RUN uv pip install .[postgres]
+RUN uv pip install pymongosql
+# Patch a real DocumentDB-incompatibility bug in pymongosql 0.7.3: get_table_names()/
+# get_view_names() call list_collection_names(filter={"type": ...}), but DocumentDB's
+# listCollections emulation rejects the "type" filter field entirely ("Field 'type' is
+# currently not supported"), so Superset's "Add Dataset" table dropdown silently returns
+# empty against any DocumentDB connection (the exception is caught and swallowed). DocumentDB
+# has no meaningful view support either, so dropping the filter (get_table_names lists every
+# collection, get_view_names always empty) is the correct DocumentDB-compatible behavior, not
+# just a bypass. Upstream: https://github.com/passren/PyMongoSQL — remove this patch if a
+# future pymongosql release fixes it.
+RUN /app/.venv/bin/python <<'PYEOF'
+import pathlib
+p = pathlib.Path("/app/.venv/lib/python3.11/site-packages/pymongosql/sqlalchemy_mongodb/sqlalchemy_dialect.py")
+text = p.read_text()
+old_table = 'return db.list_collection_names(filter={"type": {"$ne": "view"}})'
+old_view = 'return db.list_collection_names(filter={"type": "view"})'
+assert old_table in text, "pymongosql get_table_names() source changed — patch needs updating"
+assert old_view in text, "pymongosql get_view_names() source changed — patch needs updating"
+text = text.replace(old_table, "return db.list_collection_names()")
+text = text.replace(old_view, "return []")
+p.write_text(text)
+print("patched pymongosql DocumentDB listCollections filter bug")
+PYEOF
+# AWS RDS/DocumentDB combined CA bundle — required for TLS connections to DocumentDB clusters.
+# chmod is required: ADD from a URL defaults to owner-only (600) permissions, but this stage
+# runs as the non-root "superset" user at runtime.
+ADD https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem /app/certs/global-bundle.pem
+RUN chmod 644 /app/certs/global-bundle.pem
 USER superset

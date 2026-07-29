@@ -17,15 +17,16 @@
 
 # Production overrides for the artha-infra deployment (artha-prod-aps1-eks, namespace "superset").
 #
-# Do not put database.password or extraSecretEnv.SUPERSET_SECRET_KEY in this file — pass them at
-# deploy time instead, e.g.:
+# Do not put database.password, extraSecretEnv.SUPERSET_SECRET_KEY, or
+# extraSecretEnv.GUEST_TOKEN_JWT_SECRET in this file — pass them at deploy time instead, e.g.:
 #
 #   helm upgrade --install superset ./helm/superset \
 #     -n superset --create-namespace \
 #     -f helm/superset/values-prod.yaml \
 #     --set image.tag=<sha> \
 #     --set database.password="$AURORA_MASTER_PASSWORD" \
-#     --set extraSecretEnv.SUPERSET_SECRET_KEY="$SUPERSET_SECRET_KEY_PROD"
+#     --set extraSecretEnv.SUPERSET_SECRET_KEY="$SUPERSET_SECRET_KEY_PROD" \
+#     --set extraSecretEnv.GUEST_TOKEN_JWT_SECRET="$GUEST_TOKEN_JWT_SECRET_PROD"
 #
 # image.tag is intentionally left unset here — CI/the deployer supplies the built image tag.
 image:
@@ -77,4 +78,31 @@ ingress:
     # own readiness/liveness probes already use successfully.
     alb.ingress.kubernetes.io/healthcheck-path: /health
 
-# extraSecretEnv.SUPERSET_SECRET_KEY: supplied via --set at deploy time — see note above
+# extraSecretEnv.SUPERSET_SECRET_KEY / GUEST_TOKEN_JWT_SECRET: supplied via --set at deploy time
+# — see note above.
+
+# Embedded dashboards for the fundflow-intelliverse frontend (https://pitch.artha.vc).
+# GUEST_TOKEN_JWT_SECRET has a hard startup guard (superset/initialization/__init__.py) that
+# refuses to boot if EMBEDDED_SUPERSET is on and this is still the CHANGE_ME default — it must be
+# supplied via extraSecretEnv, never hardcoded here.
+#
+# NOTE: the "embed_guest" role referenced below must be created once prod is first deployed —
+# it doesn't exist yet (no prod Superset instance has been stood up). Same 15-permission set as
+# stg's embed_guest role (dashboard/chart/dataset read + query APIs only, deliberately narrower
+# than the default GUEST_ROLE_NAME="Public", which grants zero permissions on a fresh install).
+configOverrides:
+  embedding: |
+    from superset.config import CORS_OPTIONS, TALISMAN_CONFIG, FEATURE_FLAGS
+
+    FEATURE_FLAGS["EMBEDDED_SUPERSET"] = True
+    GUEST_TOKEN_JWT_SECRET = env("GUEST_TOKEN_JWT_SECRET")
+    GUEST_ROLE_NAME = "embed_guest"
+
+    CORS_OPTIONS["origins"] = CORS_OPTIONS["origins"] + ["https://pitch.artha.vc"]
+    CORS_OPTIONS["supports_credentials"] = True
+
+    TALISMAN_CONFIG["content_security_policy"]["frame-ancestors"] = ["https://pitch.artha.vc"]
+    # Disable X-Frame-Options so the CSP frame-ancestors allowlist above actually governs
+    # embedding — Flask-Talisman's default (SAMEORIGIN) would otherwise still block the iframe
+    # in browsers that honor it.
+    TALISMAN_CONFIG["frame_options"] = None
