@@ -200,6 +200,7 @@ repos:
         name: pylint with custom Superset plugins
         entry: bash
         language: system
+        pass_filenames: false
         types: [python]
         exclude: ^(tests/|superset/migrations/|scripts/|RELEASING/|docker/)
         args:

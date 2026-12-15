@@ -36,7 +36,11 @@ import ResizableContainer from 'src/dashboard/components/resizable/ResizableCont
 import BackgroundStyleDropdown from 'src/dashboard/components/menu/BackgroundStyleDropdown';
 import WithPopoverMenu from 'src/dashboard/components/menu/WithPopoverMenu';
 import backgroundStyleOptions from 'src/dashboard/util/backgroundStyleOptions';
-import { BACKGROUND_TRANSPARENT } from 'src/dashboard/util/constants';
+import {
+  BACKGROUND_TRANSPARENT,
+  GRID_COLUMN_COUNT,
+} from 'src/dashboard/util/constants';
+import { useIsEmbeddedMobile } from 'src/dashboard/util/useIsEmbeddedMobile';
 import { EMPTY_CONTAINER_Z_INDEX } from 'src/dashboard/constants';
 
 export interface ColumnProps {
@@ -161,6 +165,10 @@ const Column = (props: ColumnProps) => {
   } = props;
 
   const [isFocused, setIsFocused] = useState(false);
+  const isEmbeddedMobile = useIsEmbeddedMobile();
+  const effectiveWidth = isEmbeddedMobile
+    ? GRID_COLUMN_COUNT
+    : (columnComponent.meta.width ?? 0);
 
   const handleDeleteComponent = useCallback(() => {
     deleteComponent(id, parentId);
@@ -205,12 +213,10 @@ const Column = (props: ColumnProps) => {
         adjustableWidth
         adjustableHeight={false}
         widthStep={columnWidth}
-        widthMultiple={columnComponent.meta.width ?? 0}
+        widthMultiple={effectiveWidth}
         heightMultiple={0}
         minWidthMultiple={minColumnWidth}
-        maxWidthMultiple={
-          availableColumnCount + (columnComponent.meta.width || 0)
-        }
+        maxWidthMultiple={availableColumnCount + effectiveWidth}
         onResizeStart={onResizeStart}
         onResize={onResize}
         onResizeStop={onResizeStop}
@@ -293,7 +299,7 @@ const Column = (props: ColumnProps) => {
                     parentId={columnComponent.id}
                     depth={depth + 1}
                     index={itemIndex}
-                    availableColumnCount={columnComponent.meta.width ?? 0}
+                    availableColumnCount={effectiveWidth}
                     columnWidth={columnWidth}
                     onResizeStart={
                       onResizeStart as unknown as (

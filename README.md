@@ -184,6 +184,52 @@ Want to add support for your datastore or data engine? Read more [here](https://
 
 Try out Superset's [quickstart](https://superset.apache.org/docs/quickstart/) guide or learn about [the options for production deployments](https://superset.apache.org/docs/installation/architecture/).
 
+## Artha Staging Operations
+
+The sections below are specific to this fork's deployment on `artha-stg-aps1-eks` and are not part of upstream Superset.
+
+### Resetting the staging admin password
+
+1. Authenticate and point `kubectl` at staging — never run the reset step below without confirming the context first:
+
+   ```bash
+   aws sso login --profile artha-mgmt
+   kubectl config use-context stg
+   kubectl config current-context   # must print "stg", not "prod"
+   ```
+
+2. Find the Superset webserver pod (there's one deployment named `superset` in the `superset` namespace; worker/redis pods aren't it):
+
+   ```bash
+   kubectl get pods -n superset -l app.kubernetes.io/instance=superset,component=superset
+   ```
+
+3. Reset the password from the CLI, which is the only path that hashes it correctly:
+
+   ```bash
+   kubectl exec -n superset <pod-name> -- superset fab reset-password --username admin --password '<new-password>'
+   ```
+
+4. **Do not** reset the password from the "Edit User" screen in the Superset UI (List Users → pencil icon). That form's `password` field writes the value straight to the `ab_user.password` column via the underlying Flask-AppBuilder `UserApi`, completely unhashed — it silently breaks login rather than changing it. If you need to reset the password from the UI instead of the CLI, use the dedicated Reset Password view instead, e.g.:
+
+   ```
+   https://superset-stg.arthatest.xyz/resetpassword/form?pk=<user id>
+   ```
+
+   (`pk=1` for the default `admin` user.)
+
+5. If login still fails after a CLI reset, check whether the password field has been overwritten again via the Edit User form:
+
+   ```bash
+   cat <<'EOF' | kubectl exec -i -n superset <pod-name> -- superset shell
+   from superset import security_manager
+   u = security_manager.find_user(username='admin')
+   print(u.password)
+   EOF
+   ```
+
+   A properly-reset password looks like `scrypt:32768:8:1$...` (or similar hash prefix). If it's a plain string instead, it was set via the Edit User form and needs to be reset again via step 3 or 4.
+
 ## Get Involved
 
 - Ask and answer questions on [Stack Overflow](https://stackoverflow.com/questions/tagged/apache-superset) using the **apache-superset** tag

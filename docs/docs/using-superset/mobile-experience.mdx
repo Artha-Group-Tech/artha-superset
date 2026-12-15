@@ -38,6 +38,11 @@ at their native width.
 
 ## What works on mobile
 
+In the Artha fork, embedded dashboards also stack charts, columns, and Markdown
+tiles at full width when the embedding iframe is narrower than 768px. This layout
+applies independently of `MOBILE_CONSUMPTION_MODE` and does not enable the mobile
+navigation experience for native Superset pages.
+
 | Area | Mobile behavior |
 | --- | --- |
 | **Dashboards** | Charts stack vertically at full width, sized to the screen. Tab bars are sticky and swipeable. Native filters open in a drawer via the filter icon in the header. |

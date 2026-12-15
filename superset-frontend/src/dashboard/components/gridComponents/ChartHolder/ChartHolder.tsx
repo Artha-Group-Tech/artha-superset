@@ -42,6 +42,7 @@ import {
   GRID_MIN_ROW_UNITS,
 } from 'src/dashboard/util/constants';
 import { useIsMobile } from 'src/hooks/useIsMobile';
+import { useIsEmbeddedMobile } from 'src/dashboard/util/useIsEmbeddedMobile';
 
 export const CHART_MARGIN = 32;
 
@@ -115,6 +116,7 @@ const ChartHolder = ({
   const { chartId } = component.meta;
   const isFullSize = fullSizeChartId === chartId;
   const chartHolderRef = useRef<HTMLDivElement | null>(null);
+  const isEmbeddedMobile = useIsEmbeddedMobile();
 
   // Tracks viewport height while mobile so the height cap below stays
   // correct across device rotation and mobile browser chrome (address
@@ -199,7 +201,7 @@ const ChartHolder = ({
     // report the full column count. This keeps the pixel width handed to the
     // chart plugin (and to ResizableContainer's inline size) in sync with the
     // stacked layout instead of the desktop grid fraction.
-    if (isMobile && !editMode) {
+    if (isEmbeddedMobile || (isMobile && !editMode)) {
       return GRID_COLUMN_COUNT;
     }
 
@@ -220,6 +222,7 @@ const ChartHolder = ({
     getComponentById,
     isMobile,
     editMode,
+    isEmbeddedMobile,
     parentComponent.meta.width,
     parentComponent.parents,
     parentComponent.type,

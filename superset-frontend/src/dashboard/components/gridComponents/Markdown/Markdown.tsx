@@ -59,10 +59,12 @@ import type { LayoutItem, RootState } from 'src/dashboard/types';
 import type { DropResult } from 'src/dashboard/components/dnd/dragDroppableConfig';
 import { ROW_TYPE, COLUMN_TYPE } from 'src/dashboard/util/componentTypes';
 import {
+  GRID_COLUMN_COUNT,
   GRID_MIN_COLUMN_COUNT,
   GRID_MIN_ROW_UNITS,
   GRID_BASE_UNIT,
 } from 'src/dashboard/util/constants';
+import { useIsEmbeddedMobile } from 'src/dashboard/util/useIsEmbeddedMobile';
 
 export interface EditorInstance {
   resize?: (force: boolean) => void;
@@ -598,8 +600,10 @@ function Markdown({
   );
 
   // inherit the size of parent columns
-  const widthMultiple =
-    parentComponent.type === COLUMN_TYPE
+  const isEmbeddedMobile = useIsEmbeddedMobile();
+  const widthMultiple = isEmbeddedMobile
+    ? GRID_COLUMN_COUNT
+    : parentComponent.type === COLUMN_TYPE
       ? parentComponent.meta.width || GRID_MIN_COLUMN_COUNT
       : component.meta.width || GRID_MIN_COLUMN_COUNT;
 

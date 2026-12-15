@@ -46,6 +46,7 @@ import WithPopoverMenu from 'src/dashboard/components/menu/WithPopoverMenu';
 import backgroundStyleOptions from 'src/dashboard/util/backgroundStyleOptions';
 import { BACKGROUND_TRANSPARENT } from 'src/dashboard/util/constants';
 import { isEmbedded } from 'src/dashboard/util/isEmbedded';
+import { useIsEmbeddedMobile } from 'src/dashboard/util/useIsEmbeddedMobile';
 import {
   EMPTY_CONTAINER_Z_INDEX,
   FORCE_IN_VIEW_EVENT,
@@ -146,6 +147,15 @@ const GridRow = styled.div<{ editMode: boolean }>`
         }
       `
     }
+
+    &.grid-row--mobile-stack {
+      flex-direction: column;
+
+      & > :not(:last-child):not(.hover-menu) {
+        margin-right: 0;
+        margin-bottom: ${theme.sizeUnit * 4}px;
+      }
+    }
   `}
 `;
 
@@ -185,6 +195,7 @@ const Row = memo((props: RowProps) => {
   const [hoverMenuHovered, setHoverMenuHovered] = useState(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const isComponentVisibleRef = useRef(isComponentVisible);
+  const isEmbeddedMobile = useIsEmbeddedMobile();
 
   useEffect(() => {
     isComponentVisibleRef.current = isComponentVisible;
@@ -364,6 +375,7 @@ const Row = memo((props: RowProps) => {
             'grid-row',
             rowItems.length === 0 && 'grid-row--empty',
             hoverMenuHovered && 'grid-row--hovered',
+            isEmbeddedMobile && 'grid-row--mobile-stack',
             backgroundStyle.className,
           )}
           data-test={`grid-row-${backgroundStyle.className}`}
@@ -485,6 +497,7 @@ const Row = memo((props: RowProps) => {
       handleMenuHover,
       hoverMenuHovered,
       isComponentVisible,
+      isEmbeddedMobile,
       isFocused,
       isInView,
       onChangeTab,

@@ -19,6 +19,8 @@
 .*geojson
 DISCLAIMER
 licenses/*
+# Public AWS RDS/DocumentDB CA bundle (PEM certificate data)
+global-bundle.pem
 node_modules/*
 rat-results.txt
 babel-node
