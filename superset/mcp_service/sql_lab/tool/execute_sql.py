@@ -23,11 +23,11 @@ Database.execute() API with RLS, template rendering, and security validation.
 """
 
 import logging
-from decimal import Decimal
 from typing import Any
 
 import pandas as pd
 from fastmcp import Context
+from jinja2.exceptions import TemplateError
 from superset_core.mcp.decorators import tool, ToolAnnotations
 from superset_core.queries.types import (
     CacheOptions,
@@ -37,7 +37,14 @@ from superset_core.queries.types import (
 )
 
 from superset.errors import SupersetErrorType
-from superset.exceptions import OAuth2Error, OAuth2RedirectError
+from superset.exceptions import (
+    OAuth2Error,
+    OAuth2RedirectError,
+    SupersetParseError,
+    SupersetSecurityException,
+    SupersetSyntaxErrorException,
+    SupersetTemplateException,
+)
 from superset.extensions import event_logger
 from superset.mcp_service.sql_lab.schemas import (
     ColumnInfo,
@@ -50,30 +57,37 @@ from superset.mcp_service.utils.oauth2_utils import (
     build_oauth2_redirect_message,
     OAUTH2_CONFIG_ERROR_MESSAGE,
 )
+from superset.mcp_service.utils.tool_errors import report_tool_error
 from superset.sql.parse import SQLScript
 
 logger = logging.getLogger(__name__)
 
 
+def _invalid_sql_response() -> ExecuteSqlResponse:
+    """Response for SQL that could not be rendered or parsed for validation."""
+    return ExecuteSqlResponse(
+        success=False,
+        error=(
+            "SQL could not be parsed for security validation. "
+            "Please check your SQL syntax and try again."
+        ),
+        error_type=SupersetErrorType.INVALID_SQL_ERROR.value,
+    )
+
+
 async def _validate_non_destructive_sql(
-    request: ExecuteSqlRequest,
     ctx: Context,
     database: Any,
+    rendered_sql: str,
     sql_preview: str,
 ) -> ExecuteSqlResponse | None:
-    """Return an error response when SQL cannot safely be executed."""
+    """Return an error response when SQL cannot safely be executed.
+
+    :param rendered_sql: The rendered SQL that is executed, inspected as-is
+    """
     with event_logger.log_context(action="mcp.execute_sql.ddl_check"):
         try:
-            sql_to_check: str = request.sql
-            if request.template_params:
-                from superset.jinja_context import get_template_processor
-
-                tp = get_template_processor(database=database)
-                sql_to_check = tp.process_template(
-                    request.sql, **request.template_params
-                )
-
-            script = SQLScript(sql_to_check, database.db_engine_spec.engine)
+            script = SQLScript(rendered_sql, database.db_engine_spec.engine)
             if script.has_destructive():
                 await ctx.error("Destructive DDL blocked: sql_preview=%r" % sql_preview)
                 return ExecuteSqlResponse(
@@ -86,17 +100,12 @@ async def _validate_non_destructive_sql(
                     error_type=SupersetErrorType.DML_NOT_ALLOWED_ERROR.value,
                 )
         except Exception as parse_err:
-            await ctx.error(
-                "DDL pre-check failed to parse SQL, blocking query: %s" % str(parse_err)
+            await report_tool_error(
+                ctx,
+                "DDL pre-check failed to parse SQL, blocking query",
+                parse_err,
             )
-            return ExecuteSqlResponse(
-                success=False,
-                error=(
-                    "SQL could not be parsed for security validation. "
-                    "Please check your SQL syntax and try again."
-                ),
-                error_type=SupersetErrorType.INVALID_SQL_ERROR.value,
-            )
+            return _invalid_sql_response()
 
     return None
 
@@ -109,6 +118,8 @@ async def _validate_non_destructive_sql(
         title="Execute SQL query",
         readOnlyHint=False,
         destructiveHint=True,
+        idempotentHint=False,
+        openWorldHint=False,
     ),
 )
 async def execute_sql(request: ExecuteSqlRequest, ctx: Context) -> ExecuteSqlResponse:
@@ -133,8 +144,14 @@ async def execute_sql(request: ExecuteSqlRequest, ctx: Context) -> ExecuteSqlRes
 
     try:
         # Import inside function to avoid initialization issues
-        from superset import db, is_feature_enabled, security_manager
+        from superset import db, is_feature_enabled
         from superset.models.core import Database
+        from superset.sqllab.utils import render_and_authorize_sql
+
+        # Rendered once below; the access check, the DDL guard and execution
+        # all use that one rendered text. SQL Lab's ``template_params``
+        # defaults to ``{}`` as well, so templates always render.
+        template_params = request.template_params or {}
 
         # 1. Get database and check access
         with event_logger.log_context(action="mcp.execute_sql.db_validation"):
@@ -154,24 +171,47 @@ async def execute_sql(request: ExecuteSqlRequest, ctx: Context) -> ExecuteSqlRes
                     error_type=SupersetErrorType.DATABASE_NOT_FOUND_ERROR.value,
                 )
 
-            if not security_manager.can_access_database(database):
+            # Authorize through the same entry point as the SQL Lab
+            # execution path (``superset/sqllab/validators.py``), so both
+            # surfaces scope a query the same way: it covers database-level
+            # access and, for a user without it, requires every table the
+            # query references to resolve to a dataset they are granted.
+            # The template is rendered once here, and the rendered text is
+            # what gets checked, inspected and executed below.
+            try:
+                rendered_sql = render_and_authorize_sql(
+                    database,
+                    request.sql,
+                    template_params,
+                    catalog=request.catalog,
+                    schema=request.schema_name,
+                )
+            except SupersetSecurityException as ex:
                 await ctx.warning(
-                    "Access denied to database: %s" % database.database_name
+                    "Access denied for query on database: %s" % database.database_name
                 )
                 return ExecuteSqlResponse(
                     success=False,
-                    error=f"Access denied to database {database.database_name}",
-                    error_type=SupersetErrorType.DATABASE_SECURITY_ACCESS_ERROR.value,
+                    error=ex.error.message,
+                    error_type=ex.error.error_type.value,
                 )
+            except (
+                SupersetParseError,
+                SupersetSyntaxErrorException,
+                SupersetTemplateException,
+                TemplateError,
+            ):
+                # Rendering and checking the query parses it, so malformed
+                # Jinja or SQL surfaces here.
+                await ctx.error("Query could not be parsed for access validation")
+                return _invalid_sql_response()
 
         # 2. Block destructive DDL (DROP, TRUNCATE, ALTER)
         # Fail-closed: if parsing fails, block the query rather than
         # allowing potentially destructive SQL to bypass the check.
-        # Render Jinja2 templates first so templated SQL can be parsed.
-        validation_error: (
-            ExecuteSqlResponse | None
-        ) = await _validate_non_destructive_sql(request, ctx, database, sql_preview)
-        if validation_error is not None:
+        if validation_error := await _validate_non_destructive_sql(
+            ctx, database, rendered_sql, sql_preview
+        ):
             return validation_error
 
         # 3. Build QueryOptions and execute query
@@ -181,14 +221,15 @@ async def execute_sql(request: ExecuteSqlRequest, ctx: Context) -> ExecuteSqlRes
             schema=request.schema_name,
             limit=request.limit,
             timeout_seconds=request.timeout,
-            template_params=request.template_params,
+            # Already rendered above: ``None`` executes the text as-is.
+            template_params=None,
             dry_run=request.dry_run,
             cache=cache_opts,
         )
 
         # 4. Execute query
         with event_logger.log_context(action="mcp.execute_sql.query_execution"):
-            result = database.execute(request.sql, options)
+            result = database.execute(rendered_sql, options)
 
         # 5. Convert to MCP response format
         with event_logger.log_context(action="mcp.execute_sql.response_conversion"):
@@ -210,21 +251,7 @@ async def execute_sql(request: ExecuteSqlRequest, ctx: Context) -> ExecuteSqlRes
                 "template_params supplied but ENABLE_TEMPLATE_PROCESSING is off"
             )
 
-        # Log successful execution
-        if response.success:
-            await ctx.info(
-                "SQL execution completed successfully: rows_returned=%s, "
-                "execution_time=%s"
-                % (
-                    response.row_count,
-                    response.execution_time,
-                )
-            )
-        else:
-            await ctx.info(
-                "SQL execution failed: error=%s, error_type=%s"
-                % (response.error, response.error_type)
-            )
+        await _log_execution_result(response, ctx)
 
         return response
 
@@ -235,43 +262,49 @@ async def execute_sql(request: ExecuteSqlRequest, ctx: Context) -> ExecuteSqlRes
         )
         return ExecuteSqlResponse(
             success=False,
+            query_id=ex.query_id,
             error=build_oauth2_redirect_message(ex),
             error_type=SupersetErrorType.OAUTH2_REDIRECT.value,
         )
-    except OAuth2Error:
+    except OAuth2Error as ex:
         await ctx.error(
             "OAuth2 configuration/flow error: database_id=%s" % request.database_id
         )
         return ExecuteSqlResponse(
             success=False,
+            query_id=ex.query_id,
             error=OAUTH2_CONFIG_ERROR_MESSAGE,
             error_type=SupersetErrorType.OAUTH2_REDIRECT_ERROR.value,
         )
     except Exception as e:
-        await ctx.error(
-            "SQL execution failed: error=%s, database_id=%s"
-            % (
-                str(e),
-                request.database_id,
-            )
+        await report_tool_error(
+            ctx,
+            "SQL execution failed",
+            e,
+            database_id=request.database_id,
         )
         raise
 
 
-def _sanitize_row_values(rows: list[dict[str, Any]]) -> None:
-    """Sanitize non-serializable values in rows for JSON serialization."""
-    for row in rows:
-        for key, value in row.items():
-            if isinstance(value, (bytes, memoryview)):
-                raw = bytes(value) if isinstance(value, memoryview) else value
-                try:
-                    row[key] = raw.decode("utf-8")
-                except (UnicodeDecodeError, AttributeError):
-                    row[key] = raw.hex()
-            elif isinstance(value, Decimal):
-                row[key] = float(value)
-            elif not isinstance(value, (str, int, float, bool, type(None), list, dict)):
-                row[key] = str(value)
+async def _log_execution_result(
+    response: ExecuteSqlResponse,
+    ctx: Context,
+) -> None:
+    """Log the outcome of an SQL execution."""
+    if response.success:
+        await ctx.info(
+            "SQL execution completed successfully: rows_returned=%s, "
+            "execution_time=%s"
+            % (
+                response.row_count,
+                response.execution_time,
+            )
+        )
+    else:
+        await ctx.info(
+            "SQL execution failed: error=%s, error_type=%s"
+            % (response.error, response.error_type)
+        )
 
 
 def _data_to_statement_data(data: Any) -> StatementData:
@@ -290,7 +323,6 @@ def _data_to_statement_data(data: Any) -> StatementData:
             rows_data = [rows_data]
     elif isinstance(data, pd.DataFrame):
         rows_data = data.to_dict(orient="records")
-        _sanitize_row_values(rows_data)
         return StatementData(
             rows=rows_data,
             columns=[
@@ -306,7 +338,6 @@ def _data_to_statement_data(data: Any) -> StatementData:
     else:
         rows_data = [{"value": str(data)}]
 
-    _sanitize_row_values(rows_data)
     col_names = list(rows_data[0].keys()) if rows_data else []
     return StatementData(
         rows=rows_data,
@@ -319,7 +350,12 @@ def _convert_to_response(result: QueryResult) -> ExecuteSqlResponse:
     if result.status != QueryStatus.SUCCESS:
         return ExecuteSqlResponse(
             success=False,
-            error=result.error_message,
+            query_id=result.query_id,
+            error=(
+                "Query was stopped"
+                if result.status == QueryStatus.STOPPED
+                else result.error_message
+            ),
             error_type=result.status.value,
         )
 
@@ -337,8 +373,13 @@ def _convert_to_response(result: QueryResult) -> ExecuteSqlResponse:
         statements.append(
             StatementInfo(
                 original_sql=stmt.original_sql,
-                executed_sql=stmt.executed_sql,
+                executed_sql=(
+                    stmt.executed_sql
+                    if stmt.executed_sql != stmt.original_sql
+                    else None
+                ),
                 row_count=stmt.row_count,
+                truncated=stmt.truncated,
                 execution_time_ms=stmt.execution_time_ms,
                 data=stmt_data,
             )
@@ -361,6 +402,8 @@ def _convert_to_response(result: QueryResult) -> ExecuteSqlResponse:
         rows = last_data_stmt.data.rows
         columns = last_data_stmt.data.columns
         row_count = len(last_data_stmt.data.rows)
+        # Keep the promoted result only at the top level, not in both places.
+        last_data_stmt.data = None
     elif result.statements:
         # DML-only query
         last_stmt = result.statements[-1]
@@ -375,13 +418,14 @@ def _convert_to_response(result: QueryResult) -> ExecuteSqlResponse:
             "data-bearing statements. "
             "The top-level rows/columns contain only the "
             "last data-bearing statement's results. "
-            "Check the 'data' field in each entry of the "
-            "'statements' array to see results from ALL "
-            "statements."
+            "Earlier results are in the 'data' field of the "
+            "'statements' array; the last data-bearing statement's "
+            "'data' is null to avoid duplicating the top-level result."
         )
 
     return ExecuteSqlResponse(
         success=True,
+        query_id=result.query_id,
         rows=rows,
         columns=columns,
         row_count=row_count,

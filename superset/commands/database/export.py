@@ -26,7 +26,10 @@ from superset.commands.database.exceptions import DatabaseNotFoundError
 from superset.daos.database import DatabaseDAO
 from superset.commands.export.models import ExportModelsCommand
 from superset.models.core import Database
-from superset.utils.dict_import_export import EXPORT_VERSION
+from superset.utils.dict_import_export import (
+    drop_unset_database_fields,
+    EXPORT_VERSION,
+)
 from superset.utils.file import get_filename
 from superset.utils.ssh_tunnel import mask_password_info
 from superset.utils import json
@@ -75,6 +78,8 @@ class ExportDatabasesCommand(ExportModelsCommand):
         # this preserves key order, which is important
         payload = {replacements.get(key, key): value for key, value in payload.items()}
 
+        drop_unset_database_fields(payload)
+
         # TODO (betodealmeida): move this logic to export_to_dict once this
         # becomes the default export endpoint
         if payload.get("extra"):
@@ -113,8 +118,12 @@ class ExportDatabasesCommand(ExportModelsCommand):
 
     @staticmethod
     def _export(
-        model: Database, export_related: bool = True
+        model: Database, export_related: bool = True, seen: set[str] | None = None
     ) -> Iterator[tuple[str, Callable[[], str]]]:
+        # Initialize seen set if not provided
+        if seen is None:
+            seen = set()
+
         yield (
             ExportDatabasesCommand._file_name(model),
             lambda: ExportDatabasesCommand._file_content(model),

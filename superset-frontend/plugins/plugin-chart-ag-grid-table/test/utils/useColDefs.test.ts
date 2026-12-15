@@ -24,11 +24,16 @@ import {
   type SupersetTheme,
 } from '@apache-superset/core/theme';
 import { ObjectFormattingEnum } from '@superset-ui/chart-controls';
-import tinycolor from 'tinycolor2';
+import { getNumberFormatter, NumberFormats } from '@superset-ui/core';
+import { ValueGetterParams } from '@superset-ui/core/components/ThemedAgGridReact';
+import { colord, extend } from 'colord';
+import a11yPlugin from 'colord/plugins/a11y';
 import { createElement, type ComponentProps, ReactNode } from 'react';
 import { useColDefs } from '../../src/utils/useColDefs';
 import { InputColumn } from '../../src/types';
 import { ROW_NUMBER_COL_ID } from '../../src/consts';
+
+extend([a11yPlugin]);
 
 type TestCellStyleFunc = (params: unknown) => unknown;
 
@@ -68,9 +73,9 @@ function getExpectedTextColor(
   surfaceColor: string,
 ) {
   if (result.color) {
-    const parsedColor = tinycolor(result.color);
+    const parsedColor = colord(result.color);
     return parsedColor.isValid()
-      ? parsedColor.setAlpha(1).toRgbString()
+      ? parsedColor.alpha(1).toRgbString()
       : result.color;
   }
 
@@ -78,8 +83,8 @@ function getExpectedTextColor(
     return undefined;
   }
 
-  const background = tinycolor(result.backgroundColor);
-  const surface = tinycolor(surfaceColor);
+  const background = colord(result.backgroundColor);
+  const surface = colord(surfaceColor);
   if (!background.isValid() || !surface.isValid()) {
     return undefined;
   }
@@ -87,25 +92,15 @@ function getExpectedTextColor(
   const { r: bgR, g: bgG, b: bgB, a: bgAlpha } = background.toRgb();
   const { r: surfaceR, g: surfaceG, b: surfaceB } = surface.toRgb();
   const alpha = bgAlpha ?? 1;
+  const composite = colord({
+    r: bgR * alpha + surfaceR * (1 - alpha),
+    g: bgG * alpha + surfaceG * (1 - alpha),
+    b: bgB * alpha + surfaceB * (1 - alpha),
+  });
 
-  return tinycolor
-    .mostReadable(
-      tinycolor({
-        r: bgR * alpha + surfaceR * (1 - alpha),
-        g: bgG * alpha + surfaceG * (1 - alpha),
-        b: bgB * alpha + surfaceB * (1 - alpha),
-      }),
-      [
-        { r: 0, g: 0, b: 0 },
-        { r: 255, g: 255, b: 255 },
-      ],
-      {
-        includeFallbackColors: true,
-        level: 'AA',
-        size: 'small',
-      },
-    )
-    .toRgbString();
+  return composite.contrast('#000') >= composite.contrast('#fff')
+    ? 'rgb(0, 0, 0)'
+    : 'rgb(255, 255, 255)';
 }
 
 function makeThemeWrapper(theme: SupersetTheme) {
@@ -163,10 +158,50 @@ test('boolean columns use agCheckboxCellRenderer', () => {
     { wrapper: defaultThemeWrapper },
   );
 
-  const colDef = result.current[0];
+  const [colDef] = result.current;
   expect(colDef.cellRenderer).toBe('agCheckboxCellRenderer');
   expect(colDef.cellRendererParams).toEqual({ disabled: true });
   expect(colDef.cellDataType).toBe('boolean');
+});
+
+test('uses columnWidth as minWidth and falls back to 100 when auto', () => {
+  const wideCol = makeColumn({
+    key: 'name',
+    label: 'Name',
+    config: { columnWidth: 400 },
+  });
+  const autoCol = makeColumn({
+    key: 'city',
+    label: 'City',
+    config: {},
+  });
+
+  const { result, rerender } = renderHook(
+    ({ columns }) =>
+      useColDefs({
+        ...defaultProps,
+        columns,
+        data: [{ name: 'Alice', city: 'Paris' }],
+      }),
+    {
+      wrapper: defaultThemeWrapper,
+      initialProps: { columns: [wideCol, autoCol] },
+    },
+  );
+
+  expect(result.current.map(col => [col.field, col.minWidth])).toEqual([
+    ['name', 400],
+    ['city', 100],
+  ]);
+
+  rerender({
+    columns: [makeColumn({ key: 'name', label: 'Name', config: {} }), autoCol],
+  });
+
+  expect(result.current.map(col => [col.field, col.minWidth])).toEqual([
+    ['name', 100],
+    ['city', 100],
+  ]);
 });
 
 test('string columns use custom TextCellRenderer', () => {
@@ -186,7 +221,7 @@ test('string columns use custom TextCellRenderer', () => {
     { wrapper: defaultThemeWrapper },
   );
 
-  const colDef = result.current[0];
+  const [colDef] = result.current;
   expect(colDef.cellRenderer).toBeInstanceOf(Function);
   expect(colDef.cellDataType).toBe('text');
 });
@@ -210,9 +245,77 @@ test('numeric columns use custom NumericCellRenderer', () => {
     { wrapper: defaultThemeWrapper },
   );
 
-  const colDef = result.current[0];
+  const [colDef] = result.current;
   expect(colDef.cellRenderer).toBeInstanceOf(Function);
   expect(colDef.cellDataType).toBe('number');
+});
+
+test('percent metric filters on the value shown by its format', () => {
+  const percentCol = makeColumn({
+    key: '%share',
+    dataType: GenericDataType.Numeric,
+    isNumeric: true,
+    isPercentMetric: true,
+    formatter: getNumberFormatter(NumberFormats.PERCENT_3_POINT),
+  });
+  const adaptiveCol = makeColumn({
+    key: '%ratio',
+    dataType: GenericDataType.Numeric,
+    isNumeric: true,
+    isPercentMetric: true,
+    formatter: getNumberFormatter(NumberFormats.SMART_NUMBER),
+  });
+  const data = { '%share': 0.25, '%ratio': 0.25 };
+
+  const { result } = renderHook(
+    () =>
+      useColDefs({
+        ...defaultProps,
+        columns: [percentCol, adaptiveCol],
+        data: [data],
+      }),
+    { wrapper: defaultThemeWrapper },
+  );
+
+  const filterValue = (index: number) => {
+    const colDef = result.current[index];
+    const getter = colDef.filterValueGetter as (
+      params: ValueGetterParams,
+    ) => unknown;
+    return getter({ data, colDef } as unknown as ValueGetterParams);
+  };
+  expect(filterValue(0)).toBe(25);
+  expect(filterValue(1)).toBe(0.25);
+});
+
+test('percent metric Main comparison column filters on its row value', () => {
+  const mainCol = makeColumn({
+    key: 'Main %share',
+    label: 'Main',
+    dataType: GenericDataType.Numeric,
+    isNumeric: true,
+    isPercentMetric: true,
+    formatter: getNumberFormatter(NumberFormats.PERCENT_3_POINT),
+  });
+  const data = { 'Main %share': 0.25 };
+
+  const { result } = renderHook(
+    () =>
+      useColDefs({
+        ...defaultProps,
+        columns: [mainCol],
+        data: [data],
+        isUsingTimeComparison: true,
+      }),
+    { wrapper: defaultThemeWrapper },
+  );
+
+  const [colDef] = result.current;
+  const getter = colDef.filterValueGetter as (
+    params: ValueGetterParams,
+  ) => unknown;
+  expect(colDef.field).toBe('%share');
+  expect(getter({ data, colDef } as unknown as ValueGetterParams)).toBe(25);
 });
 
 test('temporal columns use custom TextCellRenderer', () => {
@@ -232,7 +335,7 @@ test('temporal columns use custom TextCellRenderer', () => {
     { wrapper: defaultThemeWrapper },
   );
 
-  const colDef = result.current[0];
+  const [colDef] = result.current;
   expect(colDef.cellRenderer).toBeInstanceOf(Function);
   expect(colDef.cellDataType).toBe('date');
 });
@@ -264,7 +367,7 @@ test('cellStyle derives readable text color from dark background formatting', ()
     { wrapper: defaultThemeWrapper },
   );
 
-  const colDef = result.current[0];
+  const [colDef] = result.current;
   const cellStyle = getCellStyleFunction(colDef.cellStyle);
   expect(
     cellStyle({
@@ -314,7 +417,7 @@ test('cellStyle keeps explicit text color over adaptive contrast', () => {
     { wrapper: defaultThemeWrapper },
   );
 
-  const colDef = result.current[0];
+  const [colDef] = result.current;
   const cellStyle = getCellStyleFunction(colDef.cellStyle);
   expect(
     cellStyle({
@@ -364,7 +467,7 @@ test('cellStyle treats legacy toTextColor formatters as text color', () => {
     { wrapper: defaultThemeWrapper },
   );
 
-  const colDef = result.current[0];
+  const [colDef] = result.current;
   const cellStyle = getCellStyleFunction(colDef.cellStyle);
   expect(getCellStyleResult(cellStyle)).toMatchObject({
     backgroundColor: '#111111',
@@ -470,6 +573,7 @@ test('cellStyle uses striped odd-row surface for adaptive contrast', () => {
         ...defaultProps,
         columns: [numericCol],
         data: [{ count: 42 }, { count: 43 }],
+        zebraStriping: true,
         columnColorFormatters: [
           {
             column: 'count',
@@ -513,6 +617,67 @@ test('cellStyle uses striped odd-row surface for adaptive contrast', () => {
       { backgroundColor },
       '#000000',
     ),
+  });
+});
+
+test('cellStyle uses a flat surface for contrast when zebra striping is disabled', () => {
+  // zebraStriping defaults to false/undefined -- AgGridTable's
+  // oddRowBackgroundColor override matches this by rendering a flat
+  // background in that case, so the contrast color computed here must not
+  // alternate either, or it'd pick a color meant for a stripe that isn't
+  // actually there.
+  const numericCol = makeColumn({
+    key: 'count',
+    label: 'Count',
+    dataType: GenericDataType.Numeric,
+    isNumeric: true,
+    isMetric: true,
+  });
+  const backgroundColor = 'rgba(0, 0, 0, 0.4)';
+
+  const { result } = renderHook(
+    () =>
+      useColDefs({
+        ...defaultProps,
+        columns: [numericCol],
+        data: [{ count: 42 }, { count: 43 }],
+        columnColorFormatters: [
+          {
+            column: 'count',
+            objectFormatting: ObjectFormattingEnum.BACKGROUND_COLOR,
+            getColorFromValue: (value: unknown) =>
+              typeof value === 'number' ? backgroundColor : undefined,
+          },
+        ],
+      }),
+    {
+      wrapper: makeThemeWrapper({
+        ...supersetTheme,
+        colorBgBase: '#ffffff',
+        colorFillQuaternary: '#000000',
+      }),
+    },
+  );
+
+  const cellStyle = getCellStyleFunction(result.current[0].cellStyle);
+  const expectedTextColor = getExpectedTextColor(
+    { backgroundColor },
+    '#ffffff',
+  );
+
+  expect(
+    getCellStyleResult(cellStyle, {
+      rowIndex: 0,
+    }),
+  ).toMatchObject({
+    '--ag-cell-value-color': expectedTextColor,
+  });
+  expect(
+    getCellStyleResult(cellStyle, {
+      rowIndex: 1,
+    }),
+  ).toMatchObject({
+    '--ag-cell-value-color': expectedTextColor,
   });
 });
 
@@ -811,6 +976,79 @@ test('cellStyle defaults non-numeric columns to left alignment', () => {
   });
 });
 
+test('cellStyle reflects an edited conditional-formatting rule (color/threshold change, same column)', () => {
+  // columnColorFormatters entries only carry a computed getColorFromValue
+  // closure -- the rule's operator/threshold/color aren't mirrored onto the
+  // entry itself. Memoizing on JSON.stringify(columnColorFormatters) alone
+  // would see the same "shape" on both renders and keep closing over the
+  // first render's (red) formatter. The memo must instead depend on the raw
+  // conditionalFormatting config, which does capture the color/threshold.
+  const numericCol = makeColumn({
+    key: 'count',
+    label: 'Count',
+    dataType: GenericDataType.Numeric,
+    isNumeric: true,
+    isMetric: true,
+  });
+  // getCommonColProps also depends on `columns`/`data` by reference (as it
+  // must, since transformProps.ts doesn't memoize them either), so those
+  // need to stay referentially stable across rerenders here -- otherwise a
+  // new array on every render would mask a broken formatter dependency by
+  // invalidating the memo for an unrelated reason.
+  const stableColumns = [numericCol];
+  const stableData = [{ count: 42 }];
+
+  const cellStyleParams = {
+    value: 42,
+    colDef: { field: 'count' },
+    rowIndex: 0,
+    node: {},
+  } as never;
+
+  const { result, rerender } = renderHook(
+    (props: { color: string; targetValue: number }) =>
+      useColDefs({
+        ...defaultProps,
+        columns: stableColumns,
+        data: stableData,
+        columnColorFormatters: [
+          {
+            column: 'count',
+            objectFormatting: ObjectFormattingEnum.BACKGROUND_COLOR,
+            getColorFromValue: (value: unknown) =>
+              value === 42 ? props.color : undefined,
+          },
+        ],
+        conditionalFormatting: [
+          {
+            column: 'count',
+            operator: '>',
+            targetValue: props.targetValue,
+            colorScheme: props.color,
+          } as never,
+        ],
+      }),
+    {
+      wrapper: defaultThemeWrapper,
+      initialProps: { color: '#ff0000', targetValue: 0 },
+    },
+  );
+
+  const firstCellStyle = getCellStyleFunction(result.current[0].cellStyle);
+  expect(firstCellStyle(cellStyleParams)).toMatchObject({
+    backgroundColor: '#ff0000',
+  });
+
+  // Same column, edited threshold/color -- must produce a fresh colDef
+  // whose cellStyle uses the new formatter, not the stale red one.
+  rerender({ color: '#0000ff', targetValue: 10 });
+
+  const secondCellStyle = getCellStyleFunction(result.current[0].cellStyle);
+  expect(secondCellStyle(cellStyleParams)).toMatchObject({
+    backgroundColor: '#0000ff',
+  });
+});
+
 test('cellStyle respects explicit horizontal alignment overrides', () => {
   const numericCol = makeColumn({
     key: 'count',
@@ -902,7 +1140,7 @@ test('valueGetter returns row numbers without server pagination', () => {
     () => useColDefs({ ...basePropsNumericColumns, showNumberedColumn: true }),
     { wrapper: defaultThemeWrapper },
   );
-  const colDef = result.current[0];
+  const [colDef] = result.current;
   const { valueGetter } = colDef;
   expect(valueGetter).toBeDefined();
   expect(typeof valueGetter).toBe('function');
@@ -933,7 +1171,7 @@ test('valueGetter respects server pagination', () => {
     () => useColDefs({ ...serverProps, showNumberedColumn: true }),
     { wrapper: defaultThemeWrapper },
   );
-  const { valueGetter } = result.current[0];
+  const [{ valueGetter }] = result.current;
   expect(typeof valueGetter).toBe('function');
 
   const getter = valueGetter as (params: {
@@ -950,7 +1188,7 @@ test('has correct static column properties', () => {
     () => useColDefs({ ...basePropsNumericColumns, showNumberedColumn: true }),
     { wrapper: defaultThemeWrapper },
   );
-  const colDef = result.current[0];
+  const [colDef] = result.current;
   expect(colDef.sortable).toBe(false);
   expect(colDef.filter).toBe(false);
   expect(colDef.pinned).toBe('left');
@@ -1027,7 +1265,7 @@ test('row number column uses theme variables for styling', () => {
     () => useColDefs({ ...basePropsNumericColumns, showNumberedColumn: true }),
     { wrapper: defaultThemeWrapper },
   );
-  const colDef = result.current[0];
+  const [colDef] = result.current;
   expect(colDef.cellStyle).toMatchObject({
     backgroundColor: expect.any(String),
     padding: '0',

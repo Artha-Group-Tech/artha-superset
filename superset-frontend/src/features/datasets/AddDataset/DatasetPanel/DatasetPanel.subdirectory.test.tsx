@@ -77,7 +77,6 @@ test('View Dataset opens a single-prefixed URL under a subdirectory deployment',
   render(
     <DatasetPanel
       tableName="example_table"
-      hasError={false}
       columnList={exampleColumns}
       loading={false}
       datasets={datasetWith(`${APP_ROOT}/explore/?datasource=1__table`)}
@@ -88,7 +87,7 @@ test('View Dataset opens a single-prefixed URL under a subdirectory deployment',
   await userEvent.click(screen.getByText('View Dataset'));
 
   expect(openSpy).toHaveBeenCalledTimes(1);
-  const openedUrl = openSpy.mock.calls[0][0];
+  const [[openedUrl]] = openSpy.mock.calls;
   expect(openedUrl).toBe(`${APP_ROOT}/explore/?datasource=1__table`);
   expect(openedUrl).not.toContain('/superset/superset');
 });
@@ -97,7 +96,6 @@ test('View Dataset passes an external explore_url through unprefixed', async () 
   render(
     <DatasetPanel
       tableName="example_table"
-      hasError={false}
       columnList={exampleColumns}
       loading={false}
       datasets={datasetWith('https://external.example.com/custom-endpoint')}

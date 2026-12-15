@@ -39,18 +39,29 @@ import {
   shouldSkipMetricColumn,
   isRegularMetric,
   isPercentMetric,
+  isServerPaginationUnsupported,
+  hasMatchingDatasourceMetadata,
+  isTimeComparison,
+  getHeaderGroupsControlProps,
+  getTimeComparisonColumnKeys,
+  getKnownColumnConfigKeys,
   ConditionalFormattingConfig,
   ObjectFormattingEnum,
   ColorSchemeEnum,
+  semanticViewOrderByChoices,
 } from '@superset-ui/chart-controls';
 import { t } from '@apache-superset/core/translation';
 import {
+  ComparisonType,
   ensureIsArray,
+  DatasourceType,
   isAdhocColumn,
   isPhysicalColumn,
   validateInteger,
   QueryFormColumn,
+  QueryFormData,
   QueryMode,
+  QueryObject,
   SMART_DATE_ID,
   validateMaxValue,
   validateServerPagination,
@@ -66,7 +77,8 @@ function getQueryMode(controls: ControlStateMapping): QueryMode {
     return mode as QueryMode;
   }
   const rawColumns = controls?.all_columns?.value as
-    QueryFormColumn[] | undefined;
+    | QueryFormColumn[]
+    | undefined;
   const hasRawColumns = rawColumns && rawColumns.length > 0;
   return hasRawColumns ? QueryMode.Raw : QueryMode.Aggregate;
 }
@@ -125,7 +137,52 @@ const allColumnsControl: typeof sharedControls.groupby = {
   }),
   visibility: isRawMode,
   resetOnHide: false,
+  rerender: ['order_by_cols'],
 };
+
+/**
+ * "Row limit" percentages on a server-paginated chart are shares of every row
+ * within the row limit. The backend refuses the combinations it can't compute;
+ * Explore can only see time comparison, so the other cases (some data sources
+ * and databases) get a general note.
+ */
+function getPercentMetricsWarning(
+  controls: ControlStateMapping,
+  formData: QueryFormData,
+): string | undefined {
+  if (
+    !controls?.server_pagination?.value ||
+    (controls.percent_metric_calculation?.value || 'row_limit') !==
+      'row_limit' ||
+    ensureIsArray(controls.percent_metrics?.value).length === 0
+  ) {
+    return undefined;
+  }
+  // As buildQuery decides: only regular metrics are compared, so without any
+  // the request carries no time offsets and the backend does not refuse it.
+  if (
+    isTimeComparison(
+      {
+        // form_data only satisfies the type; the controls below decide.
+        ...formData,
+        comparison_type: controls.comparison_type?.value as
+          | ComparisonType
+          | undefined,
+        time_compare: controls.time_compare?.value as
+          | QueryFormData['time_compare']
+          | undefined,
+      },
+      { metrics: ensureIsArray(controls.metrics?.value) } as QueryObject,
+    )
+  ) {
+    return t(
+      'With server pagination, "Row limit" percentages can\'t be combined with time comparison, so this chart will show an error. Turn off time comparison or server pagination, or calculate percentages over all records.',
+    );
+  }
+  return t(
+    "With server pagination, percentages are calculated over all rows within the row limit, not just the current page. Some data sources and databases can't compute this, and the chart will then show an error.",
+  );
+}
 
 const percentMetricsControl: typeof sharedControls.metrics = {
   ...sharedControls.metrics,
@@ -137,7 +194,10 @@ const percentMetricsControl: typeof sharedControls.metrics = {
   ),
   visibility: isAggMode,
   resetOnHide: false,
-  mapStateToProps: ({ datasource, controls }, controlState) => ({
+  // The warning reads other controls, so recompute at render from the current
+  // controls rather than track each one as a dependency.
+  shouldMapStateToProps: () => true,
+  mapStateToProps: ({ datasource, controls, form_data }, controlState) => ({
     columns: datasource?.columns || [],
     savedMetrics: defineSavedMetrics(datasource),
     datasource,
@@ -148,6 +208,7 @@ const percentMetricsControl: typeof sharedControls.metrics = {
       controls.metrics?.value,
       controlState?.value,
     ]),
+    warning: getPercentMetricsWarning(controls, form_data),
   }),
   rerender: ['groupby', 'metrics'],
   default: [],
@@ -157,12 +218,8 @@ const percentMetricsControl: typeof sharedControls.metrics = {
 /**
  * Generate comparison column names for a given column.
  */
-const generateComparisonColumns = (colname: string) => [
-  `${t('Main')} ${colname}`,
-  `# ${colname}`,
-  `△ ${colname}`,
-  `% ${colname}`,
-];
+const generateComparisonColumns = (colname: string) =>
+  getTimeComparisonColumnKeys(colname);
 
 /**
  * Generate column types for the comparison columns.
@@ -269,6 +326,12 @@ const config: ControlPanelConfig = {
             config: {
               ...sharedControls.time_grain_sqla,
               visibility: ({ controls }) => {
+                // Time grain only applies to the aggregate query, so the
+                // control must follow the query mode like its siblings do.
+                if (!isAggMode({ controls })) {
+                  return false;
+                }
+
                 const dttmLookup = Object.fromEntries(
                   ensureIsArray(controls?.groupby?.options).map(option => [
                     (option.column_name || '').toLowerCase(),
@@ -290,7 +353,26 @@ const config: ControlPanelConfig = {
               },
             },
           },
-          'temporal_columns_lookup',
+          {
+            name: 'temporal_columns_lookup',
+            config: {
+              ...sharedControls.temporal_columns_lookup,
+              // A missing entry is unknown, not evidence of a non-temporal
+              // column when classifying a dormant semantic grain.
+              initialValue: (
+                control: ControlState,
+                state: ControlPanelState | null,
+              ) =>
+                Object.fromEntries(
+                  (state?.datasource?.columns ?? [])
+                    .filter(column => typeof column.is_dttm === 'boolean')
+                    .map(column => [
+                      column.column_name ?? column.name,
+                      column.is_dttm,
+                    ]),
+                ),
+            },
+          },
         ],
         [
           {
@@ -347,11 +429,20 @@ const config: ControlPanelConfig = {
               description: t('Order results by selected columns'),
               multi: true,
               default: [],
-              mapStateToProps: ({ datasource }) => ({
-                choices: datasource?.hasOwnProperty('order_by_choices')
-                  ? (datasource as Dataset)?.order_by_choices
-                  : datasource?.columns || [],
-              }),
+              mapStateToProps: ({ datasource, controls }) => {
+                if (datasource?.type === DatasourceType.SemanticView) {
+                  return {
+                    choices: semanticViewOrderByChoices(
+                      controls?.all_columns?.value,
+                    ),
+                  };
+                }
+                return {
+                  choices: datasource?.hasOwnProperty('order_by_choices')
+                    ? (datasource as Dataset)?.order_by_choices
+                    : datasource?.columns || [],
+                };
+              },
               visibility: isRawMode,
               resetOnHide: false,
             },
@@ -387,6 +478,16 @@ const config: ControlPanelConfig = {
                 'Enable server side pagination of results (experimental feature)',
               ),
               default: false,
+              shouldMapStateToProps: () => true,
+              mapStateToProps: state => ({
+                disabled: isServerPaginationUnsupported(state),
+                disabledReason: hasMatchingDatasourceMetadata(state)
+                  ? t('This semantic view does not support server pagination.')
+                  : undefined,
+                resetLabel: hasMatchingDatasourceMetadata(state)
+                  ? t('Turn off server pagination')
+                  : undefined,
+              }),
             },
           },
         ],
@@ -399,6 +500,10 @@ const config: ControlPanelConfig = {
               label: t('Server Page Length'),
               default: 10,
               choices: SERVER_PAGE_SIZE_OPTIONS,
+              shouldMapStateToProps: () => true,
+              mapStateToProps: state => ({
+                disabled: isServerPaginationUnsupported(state),
+              }),
               description: t('Rows per page, 0 means no pagination'),
               visibility: ({ controls }: ControlPanelsContainerProps) =>
                 Boolean(controls?.server_pagination?.value),
@@ -414,7 +519,17 @@ const config: ControlPanelConfig = {
               freeForm: true,
               label: t('Row limit'),
               clearable: false,
+              shouldMapStateToProps: () => true,
               mapStateToProps: state => ({
+                paginationUnsupported: isServerPaginationUnsupported(state),
+                choices: formatSelectOptions(
+                  ROW_LIMIT_OPTIONS_TABLE.filter(
+                    value =>
+                      !isServerPaginationUnsupported(state) ||
+                      value <=
+                        (state?.common?.conf?.SQL_MAX_ROW || DEFAULT_MAX_ROW),
+                  ),
+                ),
                 maxValue: state?.common?.conf?.TABLE_VIZ_MAX_ROW_SERVER,
                 server_pagination: state?.form_data?.server_pagination,
                 maxValueWithoutServerPagination:
@@ -428,12 +543,24 @@ const config: ControlPanelConfig = {
                     state?.maxValue || DEFAULT_MAX_ROW_TABLE_SERVER,
                   ),
                 (v, state) =>
-                  validateServerPagination(
-                    v,
-                    state?.server_pagination,
-                    state?.maxValueWithoutServerPagination || DEFAULT_MAX_ROW,
-                    state?.maxValue || DEFAULT_MAX_ROW_TABLE_SERVER,
-                  ),
+                  state?.paginationUnsupported && !state?.server_pagination
+                    ? validateMaxValue(
+                        v,
+                        state?.maxValueWithoutServerPagination ||
+                          DEFAULT_MAX_ROW,
+                      ) &&
+                      t(
+                        'Lower the row limit to SQL_MAX_ROW (%s) or less.',
+                        state?.maxValueWithoutServerPagination ||
+                          DEFAULT_MAX_ROW,
+                      )
+                    : validateServerPagination(
+                        v,
+                        state?.server_pagination,
+                        state?.maxValueWithoutServerPagination ||
+                          DEFAULT_MAX_ROW,
+                        state?.maxValue || DEFAULT_MAX_ROW_TABLE_SERVER,
+                      ),
               ],
               // Re run the validations when this control value
               validationDependencies: ['server_pagination'],
@@ -463,6 +590,35 @@ const config: ControlPanelConfig = {
                 'Show total aggregations of selected metrics. Note that row limit does not apply to the result.',
               ),
               visibility: isAggMode,
+              resetOnHide: false,
+            },
+          },
+        ],
+        [
+          {
+            name: 'totals_aggregate',
+            config: {
+              type: 'SelectControl',
+              label: t('Summary aggregation'),
+              description: t(
+                'Aggregation used for the summary row. By default each metric ' +
+                  'keeps its own aggregation; Sum and Average override it for ' +
+                  'the summary row only. The override applies to simple ' +
+                  'metrics (a metric built from custom SQL always keeps its ' +
+                  'own aggregation). Overriding a count or a distinct count ' +
+                  'sums the counted column instead, which fails outright on a ' +
+                  'non-numeric column.',
+              ),
+              default: 'ORIGINAL',
+              clearable: false,
+              choices: [
+                ['ORIGINAL', t("Each metric's own")],
+                ['SUM', t('Sum')],
+                ['AVG', t('Average')],
+              ],
+              visibility: ({ controls }) =>
+                isAggMode({ controls }) &&
+                Boolean(controls?.show_totals?.value),
               resetOnHide: false,
             },
           },
@@ -529,7 +685,8 @@ const config: ControlPanelConfig = {
                 "Allow end user to drag-and-drop column headers to rearrange them. Note their changes won't persist for the next time they open the chart.",
               ),
               visibility: ({ controls }) =>
-                isEmpty(controls?.time_compare?.value),
+                isEmpty(controls?.time_compare?.value) &&
+                isEmpty(controls?.header_groups?.value),
             },
           },
         ],
@@ -544,6 +701,29 @@ const config: ControlPanelConfig = {
               description: t(
                 'Renders table cells as HTML when applicable. For example, HTML <a> tags will be rendered as hyperlinks.',
               ),
+            },
+          },
+        ],
+      ],
+    },
+    {
+      label: t('Multi-level header'),
+      expanded: true,
+      controlSetRows: [
+        [
+          {
+            name: 'header_groups',
+            config: {
+              type: 'HeaderGroupsControl',
+              label: t('Column groups'),
+              default: [],
+              renderTrigger: true,
+              shouldMapStateToProps() {
+                return true;
+              },
+              mapStateToProps(explore, _, chart) {
+                return getHeaderGroupsControlProps(explore, chart);
+              },
             },
           },
         ],
@@ -643,6 +823,10 @@ const config: ControlPanelConfig = {
                     coltypes,
                     childColumnMap,
                     timeComparisonColumnMap,
+                    knownKeys: getKnownColumnConfigKeys(
+                      _colnames || [],
+                      explore.datasource,
+                    ),
                   },
                 };
               },
@@ -756,12 +940,8 @@ const config: ControlPanelConfig = {
                 const extraColorChoices = hasTimeComparison
                   ? [
                       {
-                        value: ColorSchemeEnum.Green,
-                        label: t('Green for increase, red for decrease'),
-                      },
-                      {
-                        value: ColorSchemeEnum.Red,
-                        label: t('Red for increase, green for decrease'),
+                        label: t('Trend colors'),
+                        colors: [ColorSchemeEnum.Green, ColorSchemeEnum.Red],
                       },
                     ]
                   : [];
@@ -773,6 +953,7 @@ const config: ControlPanelConfig = {
                     (item: ConditionalFormattingConfig, index, array) => {
                       if (
                         item.colorScheme &&
+                        typeof item.colorScheme === 'string' &&
                         !['Green', 'Red'].includes(item.colorScheme)
                       ) {
                         if (item.columnFormatting === undefined) {
@@ -829,7 +1010,7 @@ const config: ControlPanelConfig = {
                       })),
                     ]
                   : [];
-                const numericColumns = hasColumns
+                const eligibleColumns = hasColumns
                   ? colnames.reduce((acc, colname, index) => {
                       if (
                         coltypes[index] === GenericDataType.Numeric ||
@@ -850,10 +1031,10 @@ const config: ControlPanelConfig = {
                   : [];
                 const columnOptions = hasTimeComparison
                   ? processComparisonColumns(
-                      numericColumns || [],
+                      eligibleColumns || [],
                       ensureIsArray(timeCompareValue)[0]?.toString() || '',
                     )
-                  : numericColumns;
+                  : eligibleColumns;
 
                 return {
                   removeIrrelevantConditions: chartStatus === 'success',
@@ -861,6 +1042,10 @@ const config: ControlPanelConfig = {
                   verboseMap,
                   allColumns,
                   extraColorChoices,
+                  serverPagination: Boolean(
+                    explore?.controls?.server_pagination?.value,
+                  ),
+                  allowAdditionalCondition: true,
                 };
               },
             },
@@ -874,7 +1059,7 @@ const config: ControlPanelConfig = {
         showCalculationType: false,
         showFullChoices: false,
       }),
-      visibility: isAggMode,
+      visibility: ({ controls }) => isAggMode({ controls }),
     },
     sections.matrixifyRowSection,
     sections.matrixifyColumnSection,

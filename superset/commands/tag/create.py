@@ -18,16 +18,15 @@ import logging
 from functools import partial
 from typing import Any
 
+from jinja2.exceptions import TemplateError
+
 from superset import security_manager
 from superset.commands.base import BaseCommand, CreateMixin
 from superset.commands.tag.exceptions import TagCreateFailedError, TagInvalidError
-from superset.commands.tag.utils import (
-    current_user_can_modify_object,
-    to_object_model,
-    to_object_type,
-)
+from superset.commands.tag.utils import to_object_model, to_object_type
+from superset.commands.utils import current_user_can_modify_object
 from superset.daos.tag import TagDAO
-from superset.exceptions import SupersetSecurityException
+from superset.exceptions import SupersetParseError, SupersetSecurityException
 from superset.tags.models import ObjectType, TagType
 from superset.utils.decorators import on_error, transaction
 
@@ -79,7 +78,12 @@ class CreateCustomTagCommand(CreateMixin, BaseCommand):
         # Skip base filter so we can distinguish "not found" from "no access"
         target_object = to_object_model(object_type, object_id, skip_base_filter=True)
         if not target_object:
-            # Allow operation on stale references; no object to authorize against
+            # The object is missing or archived, so there is nothing to
+            # authorize against. Refuse rather than skip the check, so a tag
+            # cannot be attached to an object the user may not access.
+            exceptions.append(
+                TagCreateFailedError(f"Could not find {object_type} {object_id}")
+            )
             return
 
         try:
@@ -98,8 +102,30 @@ class CreateCustomTagCommand(CreateMixin, BaseCommand):
                     )
                 )
         except SupersetSecurityException:
+            # A routine, expected authorization denial; swallowed silently by
+            # design (no logging) and surfaced to the caller as a validation
+            # failure rather than an unhandled 500.
             exceptions.append(
-                TagCreateFailedError(f"Access denied for {object_type} {object_id}")
+                TagCreateFailedError(
+                    f"Could not validate access for {object_type} {object_id}"
+                )
+            )
+        except (TemplateError, SupersetParseError) as ex:
+            # Authorizing a saved query parses its Jinja-templated SQL to resolve
+            # table references. Malformed Jinja (TemplateError) or an
+            # unresolvable partition macro (SupersetParseError) is a validation
+            # failure, not an unhandled 500 -- but unlike an access denial it is
+            # genuinely unexpected, so log it for server-side visibility and
+            # preserve the underlying error text instead of discarding it.
+            logger.warning(
+                "Could not parse query %s while validating tag access: %s",
+                object_id,
+                str(ex),
+            )
+            exceptions.append(
+                TagCreateFailedError(
+                    f"Could not validate access for {object_type} {object_id}: {ex}"
+                )
             )
 
 
@@ -143,7 +169,12 @@ class CreateCustomTagWithRelationshipsCommand(CreateMixin, BaseCommand):
                 # inaccessible object and the tag write would pass through
                 # unchecked. Skip objects the user has no access to.
                 model = to_object_model(object_type, obj_id, skip_base_filter=True)
-                if model and not current_user_can_modify_object(model):
+                # A missing or archived object has nothing to authorize
+                # against, so always skip it, whether or not it already has
+                # the tag: reporting it as tagged would reveal an archived
+                # object's tags. The DAO keeps an archived object's existing
+                # association, so a restored object still has its tags.
+                if model is None or not current_user_can_modify_object(model):
                     self._skipped_tagged_objects.add((obj_type, obj_id))
             except Exception as e:
                 exceptions.append(TagInvalidError(str(e)))

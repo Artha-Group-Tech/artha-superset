@@ -36,6 +36,7 @@ from superset.mcp_service.task.schemas import (
     TaskInfo,
     TaskList,
 )
+from superset.mcp_service.utils.tool_errors import report_tool_error
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +50,7 @@ _DEFAULT_LIST_TASKS_REQUEST = ListTasksRequest()
         title="List tasks",
         readOnlyHint=True,
         destructiveHint=False,
+        openWorldHint=False,
     ),
 )
 async def list_tasks(
@@ -133,8 +135,5 @@ async def list_tasks(
             )
 
     except Exception as e:
-        await ctx.error(
-            "Task listing failed: page=%s, error=%s, error_type=%s"
-            % (request.page, str(e), type(e).__name__)
-        )
+        await report_tool_error(ctx, "Failed to list tasks", e, page=request.page)
         raise

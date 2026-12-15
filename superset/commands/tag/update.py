@@ -22,11 +22,8 @@ from flask_appbuilder.models.sqla import Model
 from superset import db
 from superset.commands.base import BaseCommand, UpdateMixin
 from superset.commands.tag.exceptions import TagInvalidError, TagNotFoundError
-from superset.commands.tag.utils import (
-    current_user_can_modify_object,
-    to_object_model,
-    to_object_type,
-)
+from superset.commands.tag.utils import to_object_model, to_object_type
+from superset.commands.utils import current_user_can_modify_object
 from superset.daos.tag import TagDAO
 from superset.tags.models import Tag
 from superset.utils.decorators import transaction
@@ -77,7 +74,12 @@ class UpdateTagCommand(UpdateMixin, BaseCommand):
                 # the access base filter so an inaccessible object reaches the
                 # check instead of resolving to None and being written unchecked.
                 model = to_object_model(object_type, obj_id, skip_base_filter=True)
-                if model and not current_user_can_modify_object(model):
+                # A missing or archived object has nothing to authorize
+                # against, so never start a new association with it. The DAO
+                # keeps an archived object's existing association, so a
+                # restored object still has its tags, and drops a stale one
+                # on a missing id.
+                if model is None or not current_user_can_modify_object(model):
                     continue
                 accessible_objects.append([obj_type, obj_id])
             self._properties["objects_to_tag"] = accessible_objects

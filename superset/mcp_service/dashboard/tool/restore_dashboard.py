@@ -20,7 +20,7 @@ MCP tool: restore_dashboard
 """
 
 import logging
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
 from fastmcp import Context
 from sqlalchemy.exc import SQLAlchemyError
@@ -29,6 +29,7 @@ from superset_core.mcp.decorators import tool, ToolAnnotations
 from superset.commands.dashboard.exceptions import (
     DashboardForbiddenError,
     DashboardNotFoundError,
+    DashboardSlugConflictError,
 )
 from superset.commands.exceptions import CommandException
 from superset.extensions import event_logger
@@ -36,12 +37,19 @@ from superset.mcp_service.dashboard.schemas import (
     RestoreDashboardRequest,
     RestoreDashboardResponse,
 )
-from superset.mcp_service.utils import (
-    escape_llm_context_delimiters,
-    sanitize_for_llm_context,
+from superset.mcp_service.dashboard.tool.governance_utils import (
+    managed_dashboard_refusal,
+)
+from superset.mcp_service.utils.tool_errors import (
+    internal_error_response,
+    report_tool_error,
+    safe_error,
 )
 
 logger = logging.getLogger(__name__)
+
+if TYPE_CHECKING:
+    from superset.models.dashboard import Dashboard
 
 
 def _find_dashboard_for_restore(identifier: int | str) -> Any | None:
@@ -75,6 +83,39 @@ def _rollback() -> None:
         )
 
 
+def _pre_restore_refusal(dashboard: "Dashboard") -> RestoreDashboardResponse | None:
+    """Reject externally managed dashboards and rows not in trash."""
+    refusal: str | None = managed_dashboard_refusal(dashboard)
+    if refusal is not None:
+        return RestoreDashboardResponse(
+            success=False,
+            managed_externally=True,
+            error=refusal,
+        )
+
+    if dashboard.deleted_at is None:
+        return RestoreDashboardResponse(
+            success=False,
+            error=(
+                f"Dashboard '{dashboard.dashboard_title}' (id={dashboard.id}) is not "
+                "in trash; nothing to restore."
+            ),
+            error_type="NotDeleted",
+        )
+    return None
+
+
+def _restore_error_type(ex: Exception) -> str:
+    """Return the response ``error_type`` for a failed restore.
+
+    The caller can resolve a slug conflict by renaming a dashboard, so it keeps
+    a distinct error type; other failures use their ``SupersetErrorType``.
+    """
+    if isinstance(ex, DashboardSlugConflictError):
+        return "DashboardSlugConflictError"
+    return safe_error(ex).code
+
+
 @tool(
     tags=["mutate"],
     class_permission_name="Dashboard",
@@ -82,12 +123,17 @@ def _rollback() -> None:
         title="Restore dashboard",
         readOnlyHint=False,
         destructiveHint=False,
+        idempotentHint=False,
+        openWorldHint=False,
     ),
 )
 async def restore_dashboard(
     request: RestoreDashboardRequest, ctx: Context
 ) -> RestoreDashboardResponse:
     """Restore a soft-deleted dashboard from trash.
+
+    Externally managed dashboards refuse mutations with
+    ``managed_externally=True``; do not retry or request more permissions.
 
     Identify the dashboard by numeric ID or UUID string (slug lookup does not
     cover trashed dashboards). Only dashboards that were soft-deleted (moved
@@ -117,26 +163,69 @@ async def restore_dashboard(
             error_type="LookupFailed",
         )
     if not dashboard:
-        safe_id = escape_llm_context_delimiters(str(request.identifier)[:200])
-        msg = f"No dashboard found with identifier: {safe_id}."
+        display_id = str(request.identifier)[:200]
+        msg = f"No dashboard found with identifier: {display_id}."
         return RestoreDashboardResponse(success=False, error=msg, error_type="NotFound")
 
     dashboard_id = dashboard.id
-    # Dashboard titles are user-controlled; wrap before composing response
-    # text so a hostile title cannot inject prompt content into the output.
-    dashboard_name = sanitize_for_llm_context(
-        dashboard.dashboard_title, field_path=("dashboard_title",)
-    )
 
-    if dashboard.deleted_at is None:
+    # The lookup above deliberately bypasses the RBAC base filter (see
+    # _find_dashboard_for_restore), so enforce the restore audience *before*
+    # composing any response that embeds the dashboard's title: without this
+    # gate, iterating identifiers would disclose the existence and exact title
+    # of dashboards the caller cannot see (the web API answers 404 for those).
+    from superset import security_manager
+    from superset.exceptions import SupersetSecurityException
+
+    try:
+        try:
+            security_manager.raise_for_editorship(dashboard)
+        except SupersetSecurityException:
+            from superset.daos.dashboard import DashboardDAO
+
+            # Distinguish "visible but not an editor" from "outside the
+            # caller's RBAC scope": the latter must be indistinguishable
+            # from a dashboard that does not exist.
+            visible = DashboardDAO.find_by_id_or_uuid(
+                str(request.identifier), skip_visibility_filter=True
+            )
+            if visible is None:
+                display_id = str(request.identifier)[:200]
+                return RestoreDashboardResponse(
+                    success=False,
+                    error=f"No dashboard found with identifier: {display_id}.",
+                    error_type="NotFound",
+                )
+            await ctx.warning(
+                "Permission denied restoring dashboard id=%s" % (dashboard_id,)
+            )
+            return RestoreDashboardResponse(
+                success=False,
+                permission_denied=True,
+                error=(
+                    f"You do not have permission to restore dashboard "
+                    f"id={dashboard_id}. Ask the user to restore it or grant "
+                    "access; do not retry."
+                ),
+                error_type="Forbidden",
+            )
+    except SQLAlchemyError:
+        _rollback()
+        logger.exception("Editorship check failed during restore_dashboard")
         return RestoreDashboardResponse(
             success=False,
-            error=(
-                f"Dashboard '{dashboard_name}' (id={dashboard_id}) is not in "
-                "trash; nothing to restore."
-            ),
-            error_type="NotDeleted",
+            error="Dashboard lookup failed due to a database error.",
+            error_type="LookupFailed",
         )
+
+    # Dashboard titles are user-controlled and must remain exact in response text.
+    dashboard_name = dashboard.dashboard_title
+
+    pre_restore_refusal: RestoreDashboardResponse | None = _pre_restore_refusal(
+        dashboard
+    )
+    if pre_restore_refusal is not None:
+        return pre_restore_refusal
 
     # The try/except sits inside log_context so failed restore attempts are
     # recorded in the audit log too — the context manager does not log when
@@ -145,15 +234,21 @@ async def restore_dashboard(
         try:
             from superset.commands.dashboard.restore import RestoreDashboardCommand
 
-            RestoreDashboardCommand(str(dashboard.uuid)).run()
+            command: RestoreDashboardCommand = RestoreDashboardCommand(
+                str(dashboard.uuid)
+            )
+            command.run()
 
             return RestoreDashboardResponse(
                 success=True,
                 restored_id=dashboard_id,
                 restored_name=dashboard_name,
-                message=(
-                    f"Restored dashboard '{dashboard_name}' "
-                    f"(id={dashboard_id}) from trash."
+                message=" ".join(
+                    [
+                        f"Restored dashboard '{dashboard_name}' "
+                        f"(id={dashboard_id}) from trash.",
+                        *command.warnings,
+                    ]
                 ),
             )
         except DashboardForbiddenError:
@@ -177,17 +272,17 @@ async def restore_dashboard(
             )
         except (CommandException, SQLAlchemyError, ValueError) as ex:
             _rollback()
-            await ctx.error(
-                "Dashboard restore failed: %s: %s" % (type(ex).__name__, ex)
+            await report_tool_error(
+                ctx,
+                "Dashboard restore failed",
+                ex,
+                dashboard_id=dashboard_id,
             )
-            return RestoreDashboardResponse(
+            return internal_error_response(
+                RestoreDashboardResponse,
+                "Dashboard restore failed",
+                ex,
+                log=False,
                 success=False,
-                # Raw SQLAlchemy text can leak SQL or connection details; command
-                # and validation messages are user-facing by design.
-                error=(
-                    "Dashboard restore failed due to a database error."
-                    if isinstance(ex, SQLAlchemyError)
-                    else f"Dashboard restore failed: {ex}"
-                ),
-                error_type=type(ex).__name__,
+                error_type=_restore_error_type(ex),
             )

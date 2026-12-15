@@ -23,6 +23,7 @@ import {
   makeApi,
   SupersetClient,
   JsonObject,
+  ErrorTypeEnum,
   getClientErrorObject,
 } from '@superset-ui/core';
 
@@ -35,21 +36,30 @@ import {
   getSSHPrivateKeysNeeded,
   getSSHPrivateKeyPasswordsNeeded,
   getEncryptedExtraFieldsNeeded,
+  getUnknownFields,
 } from 'src/views/CRUD/utils';
 import type {
   ListViewFetchDataConfig as FetchDataConfig,
   ListViewFilterValue as FilterValue,
 } from 'src/components';
-import Chart, { Slice } from 'src/types/Chart';
+import { Chart, Slice } from 'src/types/Chart';
 import copyTextToClipboard from 'src/utils/copy';
 import { getShareableUrl } from 'src/utils/navigationUtils';
 import SupersetText from 'src/utils/textUtils';
 import { DatabaseObject } from 'src/features/databases/types';
 import {
+  subscribeRealtime,
+  subscribeRealtimeOpen,
+} from 'src/middleware/realtime';
+import {
   FavoriteStatus,
   FileEncryptedExtraFields,
   ImportResourceName,
 } from './types';
+
+// Realtime list views coalesce a burst of entity-change nudges into at most one
+// batched row fetch per this window, bounding backend load under heavy churn.
+export const REALTIME_REFETCH_DEBOUNCE_MS = 1000;
 
 interface ListViewResourceState<D extends object = any> {
   loading: boolean;
@@ -60,6 +70,15 @@ interface ListViewResourceState<D extends object = any> {
   bulkSelectEnabled: boolean;
   lastFetched?: string;
 }
+
+const reservedListQueryParams = new Set([
+  'filters',
+  'order_column',
+  'order_direction',
+  'page',
+  'page_size',
+  'select_columns',
+]);
 
 const parsedErrorMessage = (
   errorMessage: Record<string, string[] | string> | string,
@@ -86,6 +105,10 @@ export function useListViewResource<D extends object = any>(
   baseFilters?: FilterValue[], // must be memoized
   initialLoadingState = true,
   selectColumns?: string[],
+  // Realtime: when enabled, the list subscribes to the entity-change nudge
+  // channel and live-patches only its currently-displayed rows (see the
+  // realtime effect below).
+  enableRealtime = false,
 ) {
   const [state, setState] = useState<ListViewResourceState<D>>({
     count: 0,
@@ -148,6 +171,7 @@ export function useListViewResource<D extends object = any>(
   );
 
   const lastFetchDataConfigRef = useRef<FetchDataConfig | null>(null);
+  const latestRequestIdRef = useRef(0);
 
   const fetchData = useCallback(
     ({
@@ -155,12 +179,17 @@ export function useListViewResource<D extends object = any>(
       pageSize,
       sortBy,
       filters: filterValues,
+      extraQueryParams,
     }: FetchDataConfig) => {
+      const requestId = latestRequestIdRef.current + 1;
+      latestRequestIdRef.current = requestId;
+      const isLatest = () => latestRequestIdRef.current === requestId;
       const config: FetchDataConfig = {
         filters: filterValues,
         pageIndex,
         pageSize,
         sortBy,
+        extraQueryParams,
       };
       lastFetchDataConfigRef.current = config;
       // set loading state, cache the last config for refreshing data.
@@ -176,13 +205,22 @@ export function useListViewResource<D extends object = any>(
         .map(({ id, operator: opr, value }) => ({
           col: id,
           opr,
-          value:
-            value && typeof value === 'object' && 'value' in value
+          value: Array.isArray(value)
+            ? value.map(v =>
+                v && typeof v === 'object' && 'value' in v ? v.value : v,
+              )
+            : value && typeof value === 'object' && 'value' in value
               ? value.value
               : value,
         }));
 
+      const safeExtraQueryParams = Object.fromEntries(
+        Object.entries(extraQueryParams ?? {}).filter(
+          ([key]) => !reservedListQueryParams.has(key),
+        ),
+      );
       const queryParams = rison.encode_uri({
+        ...safeExtraQueryParams,
         order_column: sortBy[0].id,
         order_direction: sortBy[0].desc ? 'desc' : 'asc',
         page: pageIndex,
@@ -196,24 +234,31 @@ export function useListViewResource<D extends object = any>(
       })
         .then(
           ({ json = {} }) => {
+            if (!isLatest()) {
+              return;
+            }
             updateState({
               collection: json.result,
               count: json.count,
               lastFetched: new Date().toISOString(),
             });
           },
-          createErrorHandler(errMsg =>
-            handleErrorMsg(
-              t(
-                'An error occurred while fetching %ss: %s',
-                resourceLabel,
-                errMsg,
-              ),
-            ),
-          ),
+          createErrorHandler(errMsg => {
+            if (isLatest()) {
+              handleErrorMsg(
+                t(
+                  'An error occurred while fetching %ss: %s',
+                  resourceLabel,
+                  errMsg,
+                ),
+              );
+            }
+          }),
         )
         .finally(() => {
-          updateState({ loading: false });
+          if (isLatest()) {
+            updateState({ loading: false });
+          }
         });
     },
     [
@@ -238,6 +283,104 @@ export function useListViewResource<D extends object = any>(
     },
     [fetchData],
   );
+
+  // Realtime list updates: on an entity-change nudge for a row currently on
+  // screen, debounce-collect the ids and batch-refetch just those rows through
+  // the normal authorized list endpoint (authz/RLS still apply), merging them in
+  // place. Update-only — no new-row insertion — and best-effort, so a downed
+  // socket just defers the update to the next normal fetch.
+  const collectionRef = useRef(state.collection);
+  collectionRef.current = state.collection;
+
+  useEffect(() => {
+    if (!enableRealtime) return undefined;
+
+    const pendingIds = new Set<string>();
+    let debounceId: ReturnType<typeof setTimeout> | undefined;
+
+    // Nudges carry the row's integer primary key (see superset/tasks/manager.py),
+    // which is also what the list endpoint filters on.
+    const rowId = (row: D): string =>
+      String((row as Record<string, unknown>).id);
+    const isDisplayed = (id: string): boolean =>
+      collectionRef.current.some(row => rowId(row) === id);
+
+    // Batch-fetch the given displayed rows and merge them in place (keep order,
+    // count, and untouched row references so React re-renders only changed rows).
+    const patchRows = (ids: string[]) => {
+      if (!ids.length) return;
+      // Snapshot the latest full-fetch request id; if a newer page/filter/refresh
+      // (fetchData) lands before this background patch resolves, discard the patch
+      // so a stale reconcile snapshot can't overwrite fresher rows by id.
+      const requestId = latestRequestIdRef.current;
+      const query = rison.encode_uri({
+        filters: [{ col: 'id', opr: 'in', value: ids }],
+        page: 0,
+        page_size: ids.length,
+      });
+      SupersetClient.get({ endpoint: `/api/v1/${resource}/?q=${query}` })
+        .then(({ json = {} }) => {
+          if (latestRequestIdRef.current !== requestId) return;
+          const fetched: D[] = json.result ?? [];
+          if (!fetched.length) return;
+          const byId = new Map(fetched.map(row => [rowId(row), row]));
+          setState(current => ({
+            ...current,
+            collection: current.collection.map(
+              row => byId.get(rowId(row)) ?? row,
+            ),
+          }));
+        })
+        .catch(() => {
+          // Best-effort: a failed patch just leaves the stale rows until the
+          // next normal fetch; never surface a toast for a background refresh.
+        });
+    };
+
+    const flush = () => {
+      debounceId = undefined;
+      // Re-check membership: the collection may have changed (paged/filtered)
+      // since the nudges arrived, so only fetch rows still on screen.
+      const ids = [...pendingIds].filter(isDisplayed);
+      pendingIds.clear();
+      patchRows(ids);
+    };
+
+    // `entity.changed` nudges are broadcast for every entity type; filter to this
+    // list's resource by the payload's entity_type before matching rows.
+    const unsubscribe = subscribeRealtime(
+      'entity.changed',
+      (payload: unknown) => {
+        if (!payload || typeof payload !== 'object') return;
+        const { entity_type: entityType, id } = payload as {
+          entity_type?: unknown;
+          id?: unknown;
+        };
+        if (entityType !== resource || id == null) return;
+        const idStr = String(id);
+        if (!isDisplayed(idStr)) return;
+        pendingIds.add(idStr);
+        if (debounceId === undefined) {
+          debounceId = setTimeout(flush, REALTIME_REFETCH_DEBOUNCE_MS);
+        }
+      },
+    );
+
+    // Nudges are lossy and not replayed, so after recovering from a dropped
+    // socket refetch the currently-displayed rows once to reconcile anything
+    // missed while disconnected. Only on a real `reconnect`, not the initial
+    // connect (rows were just fetched). In-place merge, no full-list redraw.
+    const unsubscribeOpen = subscribeRealtimeOpen(reason => {
+      if (reason !== 'reconnect') return;
+      patchRows(collectionRef.current.map(rowId));
+    });
+
+    return () => {
+      unsubscribe();
+      unsubscribeOpen();
+      if (debounceId !== undefined) clearTimeout(debounceId);
+    };
+  }, [enableRealtime, resource]);
 
   return {
     state: {
@@ -288,7 +431,7 @@ export function useSingleViewResource<
   );
 
   const fetchResource = useCallback(
-    (resourceID: number) => {
+    (resourceID: number, shouldApplyResponse: () => boolean = () => true) => {
       // Set loading state
       updateState({
         loading: true,
@@ -302,13 +445,16 @@ export function useSingleViewResource<
       })
         .then(
           ({ json = {} }) => {
-            updateState({
-              resource: json.result,
-              error: null,
-            });
+            if (shouldApplyResponse()) {
+              updateState({
+                resource: json.result,
+                error: null,
+              });
+            }
             return json.result;
           },
           createErrorHandler((errMsg: Record<string, string[] | string>) => {
+            if (!shouldApplyResponse()) return;
             handleErrorMsg(
               t(
                 'An error occurred while fetching %ss: %s',
@@ -330,7 +476,11 @@ export function useSingleViewResource<
   );
 
   const createResource = useCallback(
-    (resource: P, hideToast = false) => {
+    (
+      resource: P,
+      hideToast = false,
+      shouldApplyResponse: () => boolean = () => true,
+    ) => {
       // Set loading state
       updateState({
         loading: true,
@@ -343,13 +493,16 @@ export function useSingleViewResource<
       })
         .then(
           ({ json = {} }) => {
-            updateState({
-              resource: { id: json.id, ...json.result },
-              error: null,
-            });
+            if (shouldApplyResponse()) {
+              updateState({
+                resource: { id: json.id, ...json.result },
+                error: null,
+              });
+            }
             return json.id;
           },
           createErrorHandler((errMsg: Record<string, string[] | string>) => {
+            if (!shouldApplyResponse()) return;
             // we did not want toasts for db-connection-ui but did not want to disable it everywhere
             if (!hideToast) {
               handleErrorMsg(
@@ -374,7 +527,14 @@ export function useSingleViewResource<
   );
 
   const updateResource = useCallback(
-    (resourceID: number, resource: P, hideToast = false, setLoading = true) => {
+    (
+      resourceID: number,
+      resource: P,
+      hideToast = false,
+      setLoading = true,
+      shouldApplyResponse: () => boolean = () => true,
+      rejectOnError = false,
+    ) => {
       // Set loading state
       if (setLoading) {
         updateState({
@@ -389,13 +549,16 @@ export function useSingleViewResource<
       })
         .then(
           ({ json = {} }) => {
-            updateState({
-              resource: { ...json.result, id: json.id },
-              error: null,
-            });
+            if (shouldApplyResponse()) {
+              updateState({
+                resource: { ...json.result, id: json.id },
+                error: null,
+              });
+            }
             return json.result;
           },
           createErrorHandler(errMsg => {
+            if (!shouldApplyResponse()) return errMsg;
             if (!hideToast) {
               handleErrorMsg(
                 t(
@@ -410,6 +573,7 @@ export function useSingleViewResource<
               error: errMsg,
             });
 
+            if (rejectOnError) throw errMsg;
             return errMsg;
           }),
         )
@@ -448,7 +612,16 @@ interface ImportResourceState {
   sshPrivateKeyNeeded: string[];
   sshPrivateKeyPasswordNeeded: string[];
   encryptedExtraFieldsNeeded: FileEncryptedExtraFields[];
+  /** Fields the server does not recognise, as `<file>: <field path>`. */
+  unknownFields: string[];
+  /** Fields skipped by the last successful import, as `<file>: <field path>`. */
+  importWarnings: string[];
   failed: boolean;
+}
+
+interface ImportResponseJson {
+  message?: string;
+  warnings?: string[];
 }
 
 export function useImportResource(
@@ -464,6 +637,8 @@ export function useImportResource(
     sshPrivateKeyNeeded: [],
     sshPrivateKeyPasswordNeeded: [],
     encryptedExtraFieldsNeeded: [],
+    unknownFields: [],
+    importWarnings: [],
     failed: false,
   });
 
@@ -481,19 +656,21 @@ export function useImportResource(
       encryptedExtraSecrets: Record<string, Record<string, string>> = {},
       overwrite = false,
       overwriteAll = false,
+      ignoreUnknownFields = false,
     ) => {
       // Set loading state
       updateState({
         loading: true,
         failed: false,
+        importWarnings: [],
       });
+
+      const RECOVERY_TEXT = t(
+        'Check the import file and destination connection settings. If the problem continues, contact an administrator with the error and time of the import.',
+      );
 
       const formData = new FormData();
       formData.append('formData', bundle);
-
-      const RE_EXPORT_TEXT = t(
-        'Please re-export your file and try importing again',
-      );
 
       /* The import bundle never contains database passwords; if required
        * they should be provided by the user during import.
@@ -549,13 +726,20 @@ export function useImportResource(
           JSON.stringify(encryptedExtraSecrets),
         );
       }
+      /* The import bundle may contain fields this Superset version does not
+       * recognise; the user can choose to skip them.
+       */
+      if (ignoreUnknownFields) {
+        formData.append('ignore_unknown_fields', 'true');
+      }
 
       return SupersetClient.post({
         endpoint: `/api/v1/${resourceName}/import/`,
         body: formData,
         headers: { Accept: 'application/json' },
       })
-        .then(() => {
+        .then(({ json }) => {
+          const { warnings = [] } = json as ImportResponseJson;
           updateState({
             passwordsNeeded: [],
             alreadyExists: [],
@@ -563,6 +747,8 @@ export function useImportResource(
             sshPrivateKeyNeeded: [],
             sshPrivateKeyPasswordNeeded: [],
             encryptedExtraFieldsNeeded: [],
+            unknownFields: [],
+            importWarnings: warnings,
             failed: false,
           });
           return true;
@@ -577,7 +763,7 @@ export function useImportResource(
                 t(
                   'An error occurred while importing %s: %s',
                   resourceLabel,
-                  error.message || error.error,
+                  [error.message || error.error, RECOVERY_TEXT].join('\n'),
                 ),
               );
               return false;
@@ -589,8 +775,8 @@ export function useImportResource(
                   resourceLabel,
                   [
                     ...error.errors.map(payload => payload.message),
-                    RE_EXPORT_TEXT,
-                  ].join('.\n'),
+                    ...(resourceName !== 'dashboard' ? [RECOVERY_TEXT] : []),
+                  ].join('\n'),
                 ),
               );
             } else {
@@ -605,6 +791,7 @@ export function useImportResource(
                   error.errors,
                 ),
                 alreadyExists: getAlreadyExists(error.errors),
+                unknownFields: getUnknownFields(error.errors),
               });
             }
             return false;
@@ -617,7 +804,22 @@ export function useImportResource(
     [handleErrorMsg, resourceLabel, resourceName, updateState],
   );
 
-  return { state, importResource };
+  const resetImportState = useCallback(() => {
+    updateState({
+      loading: false,
+      failed: false,
+      passwordsNeeded: [],
+      alreadyExists: [],
+      sshPasswordNeeded: [],
+      sshPrivateKeyNeeded: [],
+      sshPrivateKeyPasswordNeeded: [],
+      encryptedExtraFieldsNeeded: [],
+      unknownFields: [],
+      importWarnings: [],
+    });
+  }, [updateState]);
+
+  return { state, importResource, resetImportState };
 }
 
 type FavoriteStatusResponse = {
@@ -734,6 +936,8 @@ export const useChartEditModal = (
 
   function handleChartUpdated(edits: Chart) {
     // update the chart in our state with the edited info
+    // ``edits`` is the chart re-fetched after the save, so it already carries
+    // localized_name resolved for the new canonical name; the spread keeps it.
     const newCharts = charts.map((chart: Chart) =>
       chart.id === edits.id ? { ...chart, ...edits } : chart,
     );
@@ -764,9 +968,9 @@ export const copyQueryLink = (
     });
 };
 
-export const getDatabaseImages = () => SupersetText.DB_IMAGES;
+export const getDatabaseImages = () => SupersetText?.DB_IMAGES;
 
-export const getConnectionAlert = () => SupersetText.DB_CONNECTION_ALERTS;
+export const getConnectionAlert = () => SupersetText?.DB_CONNECTION_ALERTS;
 export const getDatabaseDocumentationLinks = () =>
   SupersetText.DB_CONNECTION_DOC_LINKS;
 
@@ -784,7 +988,7 @@ export const testDatabaseConnection = (
       addSuccessToast(t('Connection looks good!'));
     },
     createErrorHandler((errMsg: Record<string, string[] | string> | string) => {
-      handleErrorMsg(t('ERROR: %s', parsedErrorMessage(errMsg)));
+      handleErrorMsg(parsedErrorMessage(errMsg));
     }),
   );
 };
@@ -818,6 +1022,29 @@ const transformDB = (db: Partial<DatabaseObject> | null) => {
   return db;
 };
 
+// Types that say the connection doesn't work (rejected credentials, an
+// unreachable host or port), whether a connection was tried or an engine
+// spec's pre-check found it; as opposed to missing or malformed values.
+const CONNECTION_FAILURE_TYPES = new Set<string>([
+  ErrorTypeEnum.CONNECTION_INVALID_USERNAME_ERROR,
+  ErrorTypeEnum.CONNECTION_INVALID_PASSWORD_ERROR,
+  ErrorTypeEnum.CONNECTION_INVALID_HOSTNAME_ERROR,
+  ErrorTypeEnum.CONNECTION_PORT_CLOSED_ERROR,
+  ErrorTypeEnum.CONNECTION_HOST_DOWN_ERROR,
+  ErrorTypeEnum.CONNECTION_ACCESS_DENIED_ERROR,
+  ErrorTypeEnum.CONNECTION_UNKNOWN_DATABASE_ERROR,
+  ErrorTypeEnum.CONNECTION_DATABASE_PERMISSIONS_ERROR,
+  ErrorTypeEnum.CONNECTION_DATABASE_TIMEOUT,
+]);
+
+/** The connection doesn't work, as opposed to a value that must change. */
+const isAttemptFailure = (err: JsonObject) =>
+  !err.extra?.missing &&
+  !err.extra?.ssh_tunnel &&
+  !err.extra?.catalog &&
+  !err.extra?.credential_required &&
+  (CONNECTION_FAILURE_TYPES.has(err.error_type) || !err.extra?.invalid);
+
 export function useDatabaseValidation() {
   const [validationErrors, setValidationErrors] = useState<JsonObject | null>(
     null,
@@ -849,8 +1076,8 @@ export function useDatabaseValidation() {
       } catch (error) {
         if (typeof error.json === 'function') {
           return error.json().then(({ errors = [] }) => {
-            const parsedErrors = errors
-              .filter((err: { error_type: string; extra?: JsonObject }) => {
+            const shownErrors = errors.filter(
+              (err: { error_type: string; extra?: JsonObject }) => {
                 const allowed = [
                   'CONNECTION_MISSING_PARAMETERS_ERROR',
                   'CONNECTION_ACCESS_DENIED_ERROR',
@@ -863,8 +1090,15 @@ export function useDatabaseValidation() {
                 // hint about why).
                 if (err.extra?.ssh_tunnel) return true;
                 return allowed.includes(err.error_type) || onCreate;
-              })
-              .reduce((acc: JsonObject, err2: any) => {
+              },
+            );
+            // When nothing else is wrong (no missing or malformed values),
+            // the fields a connection failure blames are hints, not blockers:
+            // the user may retry as is, e.g. after a server-side fix.
+            const attemptFailed =
+              shownErrors.length > 0 && shownErrors.every(isAttemptFailure);
+            const parsedErrors = shownErrors.reduce(
+              (acc: JsonObject, err2: any) => {
                 const { message, extra } = err2;
 
                 if (extra?.catalog) {
@@ -911,12 +1145,39 @@ export function useDatabaseValidation() {
                   });
                 }
 
-                if (extra?.issue_codes?.length) {
+                // A connection-wide reason, once found, is what the alert shows.
+                if (extra?.issue_codes?.length && !acc.error_type) {
                   acc.description = message || extra.issue_codes[0]?.message;
                 }
 
+                // An error that names no field (e.g. a driver's
+                // ``GENERIC_DB_ENGINE_ERROR``) is about the connection as a
+                // whole, and so is a failed attempt that blames some fields
+                // (e.g. a wrong password) or a refusal to reuse a stored
+                // credential. Keep its type and reason so the modal can
+                // show them.
+                if (
+                  (attemptFailed ||
+                    extra?.credential_required ||
+                    (!extra?.invalid && !extra?.missing)) &&
+                  !acc.error_type
+                ) {
+                  acc.error_type = err2.error_type;
+                  acc.description = message || extra?.issue_codes?.[0]?.message;
+                  // Nothing was tried: the stored credential can't be reused
+                  // for a changed destination.
+                  if (extra?.credential_required) {
+                    acc.credential_required = extra.credential_required;
+                  }
+                }
+
                 return acc;
-              }, {});
+              },
+              {},
+            );
+            if (attemptFailed && parsedErrors.error_type) {
+              parsedErrors.connection_failed = true;
+            }
 
             if (!isLatest()) return null;
             setValidationErrors(parsedErrors);

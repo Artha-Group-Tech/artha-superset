@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import hashlib
 import logging
-from hashlib import md5
 from secrets import token_urlsafe
 from typing import Any
 from uuid import UUID, uuid3
@@ -29,6 +28,7 @@ from flask_babel import gettext as _
 
 from superset.key_value.exceptions import KeyValueParseKeyError
 from superset.key_value.types import Key, KeyValueFilter, KeyValueResource
+from superset.utils.hashing import md5_non_security
 from superset.utils.json import json_dumps_w_dates
 
 logger = logging.getLogger(__name__)
@@ -91,11 +91,15 @@ def _uuid_namespace_from_md5(seed: str) -> UUID:
     generated before SHA-256 became the default. It is deprecated and should not
     be selected for new deployments; prefer the SHA-256 generator instead.
     """
-    logger.warning(
+    # Hit on every fallback lookup for a not-yet-migrated legacy entry
+    # (HASH_ALGORITHM_FALLBACKS default) -- an indefinite repeat with nothing
+    # new to report each time until the entry is migrated, so info not warning.
+    # Same rationale as query_object.py's deprecated-field logging (#43520).
+    logger.info(
         "The 'md5' HASH_ALGORITHM is deprecated and retained only for "
         "backwards compatibility; prefer 'sha256' for namespace generation."
     )
-    md5_obj = md5()  # noqa: S324
+    md5_obj = md5_non_security()
     md5_obj.update(seed.encode("utf-8"))
     return UUID(md5_obj.hexdigest())
 

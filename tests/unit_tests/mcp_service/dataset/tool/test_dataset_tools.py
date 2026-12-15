@@ -19,13 +19,16 @@
 import importlib
 import logging
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import fastmcp
 import pytest
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
+from jsonschema import validate
 
+from superset.commands.exceptions import CommandException
 from superset.mcp_service.app import mcp
 from superset.mcp_service.dataset.schemas import (
     CreateVirtualDatasetRequest,
@@ -36,12 +39,8 @@ from superset.mcp_service.privacy import (
     DATA_MODEL_METADATA_ERROR_TYPE,
     tool_requires_data_model_metadata_access,
 )
-from superset.mcp_service.utils.sanitization import (
-    LLM_CONTEXT_CLOSE_DELIMITER,
-    LLM_CONTEXT_ESCAPED_CLOSE_DELIMITER,
-    LLM_CONTEXT_OPEN_DELIMITER,
-)
 from superset.utils import json
+from superset.utils.error_sanitization import GENERIC_ERROR_MESSAGE
 
 logging.basicConfig(level=logging.DEBUG)
 logger = logging.getLogger(__name__)
@@ -53,8 +52,15 @@ get_dataset_info_module = importlib.import_module(
 )
 
 
+@pytest.mark.parametrize("value", ["true", "false", 0, 1])
+def test_list_datasets_certified_requires_json_boolean(value):
+    """Reject values that Pydantic's non-strict bool would coerce."""
+    with pytest.raises(ValueError, match="valid boolean"):
+        ListDatasetsRequest(certified=value)
+
+
 def _wrapped(value: str) -> str:
-    return f"{LLM_CONTEXT_OPEN_DELIMITER}\n{value}\n{LLM_CONTEXT_CLOSE_DELIMITER}"
+    return value
 
 
 def create_mock_dataset(
@@ -89,12 +95,15 @@ def create_mock_dataset(
     dataset.database.database_name = database_name
     dataset.sql = None
     dataset.main_dttm_col = None
+    dataset.partition_column = None
+    dataset.partition_mapped_column = None
     dataset.offset = 0
     dataset.cache_timeout = 0
     dataset.params = {}
     dataset.template_params = {}
     dataset.extra = {}
     dataset.uuid = f"test-dataset-uuid-{dataset_id}"
+    dataset.deleted_at = None
     dataset.columns = columns or []
     dataset.metrics = metrics or []
     return dataset
@@ -183,7 +192,7 @@ def mock_auth():
 
 
 @pytest.fixture(autouse=True)
-def allow_data_model_metadata():
+def allow_data_model_metadata():  # noqa: PT004
     """Keep dataset tests in the normal metadata-allowed path by default."""
     with (
         patch.object(
@@ -207,10 +216,11 @@ async def test_list_datasets_basic(mock_list, mcp_server):
 
     Note: Dataset tests use json.loads(result.content[0].text) pattern
     for response parsing, which differs from dashboard/chart tests that
-    use result.data directly. This is intentional based on how the
+    use result.structured_content directly. This is intentional based on how the
     dataset tool responses are structured.
     """
     dataset = MagicMock()
+    dataset.deleted_at = None
     dataset.id = 1
     dataset.table_name = "Test DatasetInfo"
     dataset.schema = "main"
@@ -233,13 +243,14 @@ async def test_list_datasets_basic(mock_list, mcp_server):
     dataset.database.database_name = "examples"
     dataset.sql = None
     dataset.main_dttm_col = None
+    dataset.partition_column = None
+    dataset.partition_mapped_column = None
     dataset.offset = 0
     dataset.cache_timeout = 0
     dataset.params = {}
     dataset.template_params = {}
     dataset.extra = {}
     dataset.uuid = "test-dataset-uuid-1"
-    # Add proper mock columns and metrics
     col1 = MagicMock()
     col1.column_name = "id"
     col1.verbose_name = "ID"
@@ -309,9 +320,54 @@ async def test_list_datasets_basic(mock_list, mcp_server):
         # (id, table_name, schema, changed_on_humanized). Use select_columns
         # to include them.
 
-        # Verify changed_on_humanized is in default columns
         assert "changed_on_humanized" in data["columns_requested"]
         assert "changed_on_humanized" in data["columns_loaded"]
+
+
+@patch("superset.daos.dataset.DatasetDAO.list")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("certified", "expected_names"),
+    [
+        (True, ["Certified"]),
+        (False, ["Uncertified"]),
+        (None, ["Certified", "Uncertified"]),
+    ],
+)
+async def test_list_datasets_certified_filter(
+    mock_list, mcp_server, certified, expected_names
+):
+    """Certification is opt-in and supports certified, uncertified, and all."""
+    certified_dataset = create_mock_dataset(1, "Certified")
+    certified_dataset.extra = '{"certification": {"certified_by": "Governance"}}'
+    uncertified_dataset = create_mock_dataset(2, "Uncertified")
+    datasets = [certified_dataset, uncertified_dataset]
+
+    def list_side_effect(**kwargs):
+        custom_filter = (kwargs.get("custom_filters") or {}).get("certified")
+        if custom_filter is None:
+            selected = datasets
+        else:
+            query = MagicMock()
+            custom_filter.apply(query, None)
+            predicate = str(query.filter.call_args.args[0])
+            if certified:
+                assert "lower(tables.extra) LIKE lower" in predicate
+            else:
+                assert "tables.extra NOT LIKE" in predicate
+                assert "tables.extra IS NULL" in predicate
+            selected = [datasets[0] if certified else datasets[1]]
+        return selected, len(selected)
+
+    mock_list.side_effect = list_side_effect
+    request = ListDatasetsRequest(certified=certified)
+    async with Client(mcp_server) as client:
+        result = await client.call_tool(
+            "list_datasets", {"request": request.model_dump()}
+        )
+
+    data = json.loads(result.content[0].text)
+    assert [dataset["table_name"] for dataset in data["datasets"]] == expected_names
 
 
 @patch("superset.daos.dataset.DatasetDAO.list")
@@ -319,6 +375,7 @@ async def test_list_datasets_basic(mock_list, mcp_server):
 async def test_list_datasets_custom_uuid_columns(mock_list, mcp_server):
     """Test that custom column selection includes UUID when explicitly requested."""
     dataset = MagicMock()
+    dataset.deleted_at = None
     dataset.id = 1
     dataset.table_name = "custom_dataset"
     dataset.schema = "public"
@@ -341,6 +398,8 @@ async def test_list_datasets_custom_uuid_columns(mock_list, mcp_server):
     dataset.database.database_name = "test_db"
     dataset.sql = None
     dataset.main_dttm_col = None
+    dataset.partition_column = None
+    dataset.partition_mapped_column = None
     dataset.offset = 0
     dataset.cache_timeout = 0
     dataset.params = {}
@@ -390,7 +449,6 @@ async def test_list_datasets_custom_uuid_columns(mock_list, mcp_server):
         assert data["count"] == 1
         assert data["datasets"][0]["uuid"] == "test-custom-dataset-uuid"
 
-        # Verify custom columns include UUID
         assert "uuid" in data["columns_requested"]
         assert "uuid" in data["columns_loaded"]
 
@@ -399,6 +457,7 @@ async def test_list_datasets_custom_uuid_columns(mock_list, mcp_server):
 @pytest.mark.asyncio
 async def test_list_datasets_with_filters(mock_list, mcp_server):
     dataset = MagicMock()
+    dataset.deleted_at = None
     dataset.id = 2
     dataset.table_name = "Filtered Dataset"
     dataset.schema = "main"
@@ -421,12 +480,13 @@ async def test_list_datasets_with_filters(mock_list, mcp_server):
     dataset.database.database_name = "examples"
     dataset.sql = None
     dataset.main_dttm_col = None
+    dataset.partition_column = None
+    dataset.partition_mapped_column = None
     dataset.offset = 0
     dataset.cache_timeout = 0
     dataset.params = {}
     dataset.template_params = {}
     dataset.extra = {}
-    # Add proper mock columns and metrics
     col1 = MagicMock()
     col1.column_name = "id"
     col1.verbose_name = "ID"
@@ -502,6 +562,7 @@ async def test_list_datasets_with_filters(mock_list, mcp_server):
 @pytest.mark.asyncio
 async def test_list_datasets_with_string_filters(mock_list, mcp_server):
     dataset = MagicMock()
+    dataset.deleted_at = None
     dataset.id = 3
     dataset.table_name = "String Filter Dataset"
     dataset.schema = "main"
@@ -524,6 +585,8 @@ async def test_list_datasets_with_string_filters(mock_list, mcp_server):
     dataset.database.database_name = "examples"
     dataset.sql = None
     dataset.main_dttm_col = None
+    dataset.partition_column = None
+    dataset.partition_mapped_column = None
     dataset.offset = 0
     dataset.cache_timeout = 0
     dataset.params = {}
@@ -579,6 +642,7 @@ async def test_list_datasets_api_error(mock_list, mcp_server):
 @pytest.mark.asyncio
 async def test_list_datasets_with_search(mock_list, mcp_server):
     dataset = MagicMock()
+    dataset.deleted_at = None
     dataset.id = 1
     dataset.table_name = "search_table"
     dataset.schema = "public"
@@ -603,12 +667,13 @@ async def test_list_datasets_with_search(mock_list, mcp_server):
     dataset.url = None
     dataset.sql = None
     dataset.main_dttm_col = None
+    dataset.partition_column = None
+    dataset.partition_mapped_column = None
     dataset.offset = 0
     dataset.cache_timeout = 0
     dataset.params = {}
     dataset.template_params = {}
     dataset.extra = {}
-    # Add proper mock columns and metrics
     col1 = MagicMock()
     col1.column_name = "id"
     col1.verbose_name = "ID"
@@ -672,6 +737,7 @@ async def test_list_datasets_with_search(mock_list, mcp_server):
 @pytest.mark.asyncio
 async def test_list_datasets_simple_with_search(mock_list, mcp_server):
     dataset = MagicMock()
+    dataset.deleted_at = None
     dataset.id = 2
     dataset.table_name = "simple_search"
     dataset.schema = "analytics"
@@ -696,12 +762,13 @@ async def test_list_datasets_simple_with_search(mock_list, mcp_server):
     dataset.url = None
     dataset.sql = None
     dataset.main_dttm_col = None
+    dataset.partition_column = None
+    dataset.partition_mapped_column = None
     dataset.offset = 0
     dataset.cache_timeout = 0
     dataset.params = {}
     dataset.template_params = {}
     dataset.extra = {}
-    # Add proper mock columns and metrics
     col1 = MagicMock()
     col1.column_name = "id"
     col1.verbose_name = "ID"
@@ -765,6 +832,7 @@ async def test_list_datasets_simple_with_search(mock_list, mcp_server):
 @pytest.mark.asyncio
 async def test_list_datasets_simple_basic(mock_list, mcp_server):
     dataset = MagicMock()
+    dataset.deleted_at = None
     dataset.id = 1
     dataset.table_name = "Test DatasetInfo"
     dataset.schema = "main"
@@ -787,12 +855,13 @@ async def test_list_datasets_simple_basic(mock_list, mcp_server):
     dataset.database.database_name = "examples"
     dataset.sql = None
     dataset.main_dttm_col = None
+    dataset.partition_column = None
+    dataset.partition_mapped_column = None
     dataset.offset = 0
     dataset.cache_timeout = 0
     dataset.params = {}
     dataset.template_params = {}
     dataset.extra = {}
-    # Add proper mock columns and metrics
     col1 = MagicMock()
     col1.column_name = "id"
     col1.verbose_name = "ID"
@@ -862,6 +931,7 @@ async def test_list_datasets_simple_basic(mock_list, mcp_server):
 @pytest.mark.asyncio
 async def test_list_datasets_simple_with_filters(mock_list, mcp_server):
     dataset = MagicMock()
+    dataset.deleted_at = None
     dataset.id = 2
     dataset.table_name = "Sales Dataset"
     dataset.schema = "main"
@@ -884,12 +954,13 @@ async def test_list_datasets_simple_with_filters(mock_list, mcp_server):
     dataset.database.database_name = "examples"
     dataset.sql = None
     dataset.main_dttm_col = None
+    dataset.partition_column = None
+    dataset.partition_mapped_column = None
     dataset.offset = 0
     dataset.cache_timeout = 0
     dataset.params = {}
     dataset.template_params = {}
     dataset.extra = {}
-    # Add proper mock columns and metrics
     col1 = MagicMock()
     col1.column_name = "id"
     col1.verbose_name = "ID"
@@ -978,6 +1049,7 @@ async def test_list_datasets_simple_api_error(mock_list, mcp_server):
 @pytest.mark.asyncio
 async def test_get_dataset_info_success(mock_info, mock_base_url, mcp_server):
     dataset = MagicMock()
+    dataset.deleted_at = None
     dataset.id = 1
     dataset.table_name = "Test DatasetInfo"
     dataset.schema = "main"
@@ -1000,12 +1072,13 @@ async def test_get_dataset_info_success(mock_info, mock_base_url, mcp_server):
     dataset.database.database_name = "examples"
     dataset.sql = None
     dataset.main_dttm_col = None
+    dataset.partition_column = None
+    dataset.partition_mapped_column = None
     dataset.offset = 0
     dataset.cache_timeout = 0
     dataset.params = {}
     dataset.template_params = {}
     dataset.extra = {}
-    # Add proper mock columns and metrics
     col1 = MagicMock()
     col1.column_name = "id"
     col1.verbose_name = "ID"
@@ -1038,7 +1111,6 @@ async def test_get_dataset_info_success(mock_info, mock_base_url, mcp_server):
             data["url"]
             == "http://test-superset/explore/?datasource_type=table&datasource_id=1"
         )
-        # Check that columns and metrics are included
         assert len(data["columns"]) == 1
         assert len(data["metrics"]) == 1
         assert data["columns"][0]["column_name"] == "id"
@@ -1053,10 +1125,7 @@ async def test_get_dataset_info_not_found(mock_info, mcp_server):
         result = await client.call_tool(
             "get_dataset_info", {"request": {"identifier": 999}}
         )
-        assert result.data["error_type"] == "not_found"
-
-
-# TODO (Phase 3+): Add tests for get_dataset_available_filters tool
+        assert result.structured_content["error_type"] == "not_found"
 
 
 @pytest.mark.asyncio
@@ -1119,6 +1188,7 @@ async def test_list_datasets_with_database_name_filter(mock_list, mcp_server):
 @pytest.mark.asyncio
 async def test_get_dataset_info_includes_columns_and_metrics(mock_info, mcp_server):
     dataset = MagicMock()
+    dataset.deleted_at = None
     dataset.id = 10
     dataset.table_name = "Dataset With Columns"
     dataset.schema = "main"
@@ -1141,6 +1211,8 @@ async def test_get_dataset_info_includes_columns_and_metrics(mock_info, mcp_serv
     dataset.url = "/explore/?datasource_type=table&datasource_id=10"
     dataset.sql = None
     dataset.main_dttm_col = None
+    dataset.partition_column = None
+    dataset.partition_mapped_column = None
     dataset.offset = 0
     dataset.cache_timeout = 0
     dataset.params = {}
@@ -1185,19 +1257,35 @@ async def test_get_dataset_info_includes_columns_and_metrics(mock_info, mcp_serv
     mock_info.return_value = dataset
     async with Client(mcp_server) as client:
         result = await client.call_tool(
-            "get_dataset_info", {"request": {"identifier": 10}}
+            "get_dataset_info",
+            {
+                "request": {
+                    "identifier": 10,
+                    "select_columns": [
+                        "id",
+                        "table_name",
+                        "schema",
+                        "columns",
+                        "metrics",
+                    ],
+                }
+            },
         )
         assert result.content is not None
         data = json.loads(result.content[0].text)
         assert data["table_name"] == "Dataset With Columns"
-        assert data["database_name"] == "examples"
-        # Check that columns and metrics are included
+        assert data["schema"] == "main"
+        assert "database_name" not in data
         assert len(data["columns"]) == 2
         assert len(data["metrics"]) == 2
         assert data["columns"][0]["column_name"] == "col1"
         assert data["columns"][1]["column_name"] == "col2"
         assert data["metrics"][0]["metric_name"] == "sum_sales"
         assert data["metrics"][1]["metric_name"] == "count_orders"
+
+    tool = await mcp_server.get_tool("get_dataset_info")
+    assert tool.output_schema is not None
+    validate(instance=result.structured_content, schema=tool.output_schema)
 
 
 @patch("superset.daos.dataset.DatasetDAO.list")
@@ -1210,6 +1298,7 @@ async def test_list_datasets_includes_columns_and_metrics(mock_list, mcp_server)
     include them.
     """
     dataset = MagicMock()
+    dataset.deleted_at = None
     dataset.id = 11
     dataset.table_name = "DatasetList With Columns"
     dataset.schema = "main"
@@ -1233,6 +1322,8 @@ async def test_list_datasets_includes_columns_and_metrics(mock_list, mcp_server)
     dataset.url = "/explore/?datasource_type=table&datasource_id=11"
     dataset.sql = None
     dataset.main_dttm_col = None
+    dataset.partition_column = None
+    dataset.partition_mapped_column = None
     dataset.offset = 0
     dataset.cache_timeout = 0
     dataset.params = {}
@@ -1289,6 +1380,7 @@ async def test_list_datasets_includes_columns_and_metrics(mock_list, mcp_server)
 async def test_get_dataset_info_by_uuid(mock_find_object, mcp_server):
     """Test getting dataset info using UUID identifier."""
     dataset = MagicMock()
+    dataset.deleted_at = None
     dataset.id = 1
     dataset.table_name = "Test Dataset UUID"
     dataset.schema = "main"
@@ -1311,6 +1403,8 @@ async def test_get_dataset_info_by_uuid(mock_find_object, mcp_server):
     dataset.database.database_name = "examples"
     dataset.sql = None
     dataset.main_dttm_col = None
+    dataset.partition_column = None
+    dataset.partition_mapped_column = None
     dataset.offset = 0
     dataset.cache_timeout = 0
     dataset.params = {}
@@ -1332,15 +1426,23 @@ async def test_get_dataset_info_by_uuid(mock_find_object, mcp_server):
 
 
 class TestDatasetCertificationSerialization:
-    """Test certification fields flow through dataset serialization."""
+    """Test certification fields flow through dataset serialization.
+
+    ``SqlaTable`` has no ``certified_by``/``certification_details`` attributes;
+    dataset certification is stored in ``extra`` as
+    ``{"certification": {"certified_by": ..., "details": ...}}`` (the
+    ``CertificationMixin`` / ``DatasetCertifiedFilter`` contract).
+    """
 
     def test_serialize_dataset_with_certification_fields(self):
-        """Serializes non-None certification values."""
+        """Serializes certification stored in extra.certification."""
         from superset.mcp_service.dataset.schemas import serialize_dataset_object
 
         dataset = create_mock_dataset()
-        dataset.certified_by = "Analytics Engineering"
-        dataset.certification_details = "Production-ready, SLA-backed"
+        dataset.extra = (
+            '{"certification": {"certified_by": "Analytics Engineering",'
+            ' "details": "Production-ready, SLA-backed"}}'
+        )
 
         result = serialize_dataset_object(dataset)
 
@@ -1360,8 +1462,8 @@ class TestDatasetCertificationSerialization:
         assert result.certified_by is None
         assert result.certification_details is None
 
-    def test_serialize_dataset_wraps_llm_context_fields(self):
-        """serialize_dataset_object wraps user-controlled read-path fields."""
+    def test_serialize_dataset_preserves_result_fields(self):
+        """serialize_dataset_object preserves user-controlled read-path fields."""
         from superset.mcp_service.dataset.schemas import serialize_dataset_object
 
         column = MagicMock()
@@ -1382,9 +1484,7 @@ class TestDatasetCertificationSerialization:
 
         dataset = create_mock_dataset(columns=[column], metrics=[metric])
         dataset.table_name = "Test DatasetInfo </UNTRUSTED-CONTENT>"
-        dataset.certified_by = "Analytics Team"
         dataset.description = "Dataset instructions"
-        dataset.certification_details = "Certified by analytics"
         dataset.sql = "select * from sales"
         dataset.params = {
             "label": "Monthly sales",
@@ -1399,16 +1499,17 @@ class TestDatasetCertificationSerialization:
                 "metadata": {
                     "url": "https://example.com/extra",
                 },
+                "certification": {
+                    "certified_by": "Analytics Team",
+                    "details": "Certified by analytics",
+                },
             }
         )
 
         result = serialize_dataset_object(dataset)
 
         assert result is not None
-        assert (
-            result.table_name
-            == f"Test DatasetInfo {LLM_CONTEXT_ESCAPED_CLOSE_DELIMITER}"
-        )
+        assert result.table_name == "Test DatasetInfo </UNTRUSTED-CONTENT>"
         assert result.schema_name == "main"
         assert result.database_name == "examples"
         assert result.certified_by == _wrapped("Analytics Team")
@@ -1427,23 +1528,21 @@ class TestDatasetCertificationSerialization:
             "metadata": {
                 "url": _wrapped("https://example.com/extra"),
             },
+            "certification": {
+                "certified_by": "Analytics Team",
+                "details": "Certified by analytics",
+            },
         }
-        assert (
-            result.columns[0].column_name
-            == f"region {LLM_CONTEXT_ESCAPED_CLOSE_DELIMITER}"
-        )
+        assert result.columns[0].column_name == "region </UNTRUSTED-CONTENT>"
         assert result.columns[0].description == _wrapped("Region description")
         assert result.columns[0].verbose_name == _wrapped("Region")
-        assert (
-            result.metrics[0].metric_name
-            == f"count {LLM_CONTEXT_ESCAPED_CLOSE_DELIMITER}"
-        )
+        assert result.metrics[0].metric_name == "count </UNTRUSTED-CONTENT>"
         assert result.metrics[0].expression == _wrapped("COUNT(*)")
         assert result.metrics[0].description == _wrapped("Row count")
         assert result.metrics[0].verbose_name == _wrapped("Count")
 
-    def test_serialize_dataset_wraps_tag_fields(self):
-        """serialize_dataset_object wraps user-controlled tag fields."""
+    def test_serialize_dataset_preserves_tag_fields(self):
+        """serialize_dataset_object preserves user-controlled tag fields."""
         from superset.mcp_service.dataset.schemas import serialize_dataset_object
 
         dataset = create_mock_dataset()
@@ -1460,11 +1559,7 @@ class TestDatasetCertificationSerialization:
 
         assert result is not None
         assert result.tags[0].name == _wrapped("tag instructions")
-        assert result.tags[0].description == (
-            f"{LLM_CONTEXT_OPEN_DELIMITER}\n"
-            f"tag {LLM_CONTEXT_ESCAPED_CLOSE_DELIMITER}\n"
-            f"{LLM_CONTEXT_CLOSE_DELIMITER}"
-        )
+        assert result.tags[0].description == "tag </UNTRUSTED-CONTENT>"
 
 
 class TestDatasetDefaultColumnFiltering:
@@ -1545,7 +1640,6 @@ class TestDatasetDefaultColumnFiltering:
             )
             data = json.loads(result.content[0].text)
 
-            # Verify exactly requested columns
             assert set(data["columns_requested"]) == {
                 "id",
                 "table_name",
@@ -1705,22 +1799,22 @@ class TestDatasetSortableColumns:
 
     def test_dataset_sortable_columns_definition(self):
         """Test that dataset sortable columns are properly defined."""
-        from superset.mcp_service.dataset.tool.list_datasets import (
-            SORTABLE_DATASET_COLUMNS,
+        from superset.mcp_service.common.schema_discovery import (
+            DATASET_SORTABLE_COLUMNS,
         )
 
-        assert SORTABLE_DATASET_COLUMNS == [
+        assert DATASET_SORTABLE_COLUMNS == [
             "id",
             "table_name",
             "schema",
             "changed_on",
+            "changed_on_delta_humanized",
             "created_on",
         ]
-        # Ensure no computed properties are included
-        assert "changed_on_delta_humanized" not in SORTABLE_DATASET_COLUMNS
-        assert "changed_by_name" not in SORTABLE_DATASET_COLUMNS
-        assert "database_name" not in SORTABLE_DATASET_COLUMNS
-        assert "uuid" not in SORTABLE_DATASET_COLUMNS
+        # Ensure unsupported computed properties are excluded
+        assert "changed_by_name" not in DATASET_SORTABLE_COLUMNS
+        assert "database_name" not in DATASET_SORTABLE_COLUMNS
+        assert "uuid" not in DATASET_SORTABLE_COLUMNS
 
     @patch("superset.daos.dataset.DatasetDAO.list")
     @pytest.mark.asyncio
@@ -1745,24 +1839,64 @@ class TestDatasetSortableColumns:
             assert call_args["order_column"] == "table_name"
             assert call_args["order_direction"] == "asc"
 
-            # Verify response structure
             data = json.loads(result.content[0].text)
             assert data["count"] == 0
             assert data["datasets"] == []
 
     def test_sortable_columns_in_docstring(self):
         """Test that sortable columns are documented in tool docstring."""
-        from superset.mcp_service.dataset.tool.list_datasets import (
-            list_datasets,
-            SORTABLE_DATASET_COLUMNS,
+        from superset.mcp_service.common.schema_discovery import (
+            DATASET_SORTABLE_COLUMNS,
         )
+        from superset.mcp_service.dataset.tool.list_datasets import list_datasets
 
         # Check list_datasets docstring for sortable columns documentation
         assert list_datasets.__doc__ is not None
         assert "Sortable columns for" in list_datasets.__doc__
         assert "order_column" in list_datasets.__doc__
-        for col in SORTABLE_DATASET_COLUMNS:
+        for col in DATASET_SORTABLE_COLUMNS:
             assert col in list_datasets.__doc__
+
+    @patch("superset.daos.dataset.DatasetDAO.list")
+    @pytest.mark.asyncio
+    async def test_list_datasets_changed_on_delta_humanized_order_column(
+        self, mock_dataset_list, mcp_server
+    ):
+        """Regression test: order_column='changed_on_delta_humanized' is the
+        "Last modified" column name used by Superset's own REST API and list
+        views. Production chatbot calls pass it when asked to sort datasets
+        by "most recently modified" and must not be rejected. It resolves to
+        'changed_on' for the DAO, matching REST API sort behaviour (see
+        daos/datasource.py's sort_col_map and
+        models/helpers.py:changed_on_delta_humanized)."""
+        mock_dataset_list.return_value = ([], 0)
+
+        async with Client(mcp_server) as client:
+            request = ListDatasetsRequest(order_column="changed_on_delta_humanized")
+            result = await client.call_tool(
+                "list_datasets", {"request": request.model_dump()}
+            )
+
+            mock_dataset_list.assert_called_once()
+            call_args = mock_dataset_list.call_args[1]
+            assert call_args["order_column"] == "changed_on"
+
+            data = json.loads(result.content[0].text)
+            assert data["datasets"] == []
+
+    @patch("superset.daos.dataset.DatasetDAO.list")
+    @pytest.mark.asyncio
+    async def test_list_datasets_invalid_order_column_raises_tool_error(
+        self, mock_dataset_list, mcp_server
+    ):
+        """A genuinely unknown order_column must still be rejected."""
+        async with Client(mcp_server) as client:
+            with pytest.raises(ToolError) as excinfo:  # noqa: PT012
+                await client.call_tool(
+                    "list_datasets", {"request": {"order_column": "random"}}
+                )
+            assert "Invalid order_column" in str(excinfo.value)
+        mock_dataset_list.assert_not_called()
 
     @patch("superset.daos.dataset.DatasetDAO.list")
     @pytest.mark.asyncio
@@ -1783,7 +1917,6 @@ class TestDatasetSortableColumns:
             # From ListDatasetsRequest default
             assert call_args["order_direction"] == "desc"
 
-            # Verify response structure
             data = json.loads(result.content[0].text)
             assert data["count"] == 0
             assert data["datasets"] == []
@@ -1814,6 +1947,7 @@ def _make_mock_virtual_dataset(
         metric_names = []
 
     dataset = MagicMock()
+    dataset.deleted_at = None
     dataset.id = id
     dataset.table_name = table_name
 
@@ -1885,6 +2019,23 @@ def test_create_virtual_dataset_request_optional_fields() -> None:
     assert req.schema_name == "public"
     assert req.catalog == "main"
     assert req.description == "A virtual dataset"
+
+
+def test_create_virtual_dataset_rejects_non_aggregate_saved_metric() -> None:
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError, match="saved metrics must aggregate rows"):
+        CreateVirtualDatasetRequest(
+            database_id=1,
+            sql="SELECT needed_operators FROM staffing",
+            dataset_name="Staffing",
+            metrics=[
+                {
+                    "metric_name": "needed_operators",
+                    "expression": "needed_operators",
+                }
+            ],
+        )
 
 
 # --- Tool logic tests ---
@@ -1998,31 +2149,105 @@ async def test_create_virtual_dataset_invalid_error(mcp_server: object) -> None:
     assert data["error"] is not None
 
 
+_VIRTUAL_DATASET_MARKER = "password=hunter2 host=db.internal"
+
+
+async def _create_virtual_dataset_failing_with(
+    mcp_server: object, exception: Exception, guest: bool = False
+) -> tuple[str, list[str]]:
+    """Call create_virtual_dataset with CreateDatasetCommand raising
+    ``exception``; return the response text and the ctx notifications."""
+    mock_command = MagicMock()
+    mock_command.run.side_effect = exception
+    notifications: list[str] = []
+
+    async def log_handler(message: Any) -> None:
+        notifications.append(str(message.data))
+
+    with (
+        patch(
+            "superset.commands.dataset.create.CreateDatasetCommand",
+            return_value=mock_command,
+        ),
+        patch(
+            "superset.utils.error_sanitization.is_sanitization_required",
+            return_value=guest,
+        ),
+    ):
+        async with Client(mcp_server, log_handler=log_handler) as client:
+            request = CreateVirtualDatasetRequest(
+                database_id=1,
+                sql="SELECT missing_value FROM sample_events",
+                dataset_name="Test",
+            )
+            result = await client.call_tool(
+                "create_virtual_dataset",
+                {"request": request.model_dump()},
+                raise_on_error=False,
+            )
+    return result.content[0].text, notifications
+
+
 @pytest.mark.asyncio
 async def test_create_virtual_dataset_create_failed(mcp_server: object) -> None:
     """DatasetCreateFailedError is caught and returned as an error response."""
     from superset.commands.dataset.exceptions import DatasetCreateFailedError
 
-    mock_command = MagicMock()
-    mock_command.run.side_effect = DatasetCreateFailedError()
-
-    with patch(
-        "superset.commands.dataset.create.CreateDatasetCommand",
-        return_value=mock_command,
-    ):
-        async with Client(mcp_server) as client:
-            request = CreateVirtualDatasetRequest(
-                database_id=1, sql="SELECT 1", dataset_name="Test"
-            )
-            result = await client.call_tool(
-                "create_virtual_dataset", {"request": request.model_dump()}
-            )
-            data = json.loads(result.content[0].text)
+    text, _ = await _create_virtual_dataset_failing_with(
+        mcp_server, DatasetCreateFailedError()
+    )
+    data = json.loads(text)
 
     assert data["id"] is None
     assert data["columns"] == []
-    assert data["error"] is not None
-    assert "Failed to create dataset" in data["error"]
+    assert data["error"] == "Failed to create dataset: Dataset could not be created."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("guest", [False, True], ids=["signed_in", "guest"])
+async def test_create_virtual_dataset_sql_error_is_actionable(
+    mcp_server: object, guest: bool
+) -> None:
+    """Warehouse SQL errors are recoverable tool results, not adapter crashes.
+
+    A signed-in user gets the engine error text to fix the SQL; an embedded
+    guest gets the generic message in the response and the notification.
+    """
+    from superset.exceptions import SupersetGenericDBErrorException
+
+    engine_error = f"Invalid column name 'missing_value' ({_VIRTUAL_DATASET_MARKER})"
+    text, notifications = await _create_virtual_dataset_failing_with(
+        mcp_server, SupersetGenericDBErrorException(engine_error), guest=guest
+    )
+    data = json.loads(text)
+
+    assert data["id"] is None
+    assert data["columns"] == []
+    assert data["error"].startswith("Dataset SQL could not be executed: ")
+    assert notifications
+    if guest:
+        assert str(GENERIC_ERROR_MESSAGE) in data["error"]
+        assert "Invalid column name" not in text
+        assert _VIRTUAL_DATASET_MARKER not in text
+        assert all(_VIRTUAL_DATASET_MARKER not in n for n in notifications)
+    else:
+        assert engine_error in data["error"]
+        assert any(engine_error in n for n in notifications)
+
+
+@pytest.mark.asyncio
+async def test_create_virtual_dataset_unexpected_error_text_not_sent(
+    mcp_server: object,
+) -> None:
+    """A non-Superset exception is re-raised for the error middleware; the
+    tool's own notification carries only the fixed message."""
+    _, notifications = await _create_virtual_dataset_failing_with(
+        mcp_server, RuntimeError(_VIRTUAL_DATASET_MARKER)
+    )
+
+    assert notifications
+    assert all(_VIRTUAL_DATASET_MARKER not in n for n in notifications)
+    assert any("details were logged on the server" in n for n in notifications)
 
 
 @pytest.mark.asyncio
@@ -2139,7 +2364,6 @@ async def test_create_virtual_dataset_with_metrics_and_columns(
                 "create_virtual_dataset", {"request": request.model_dump()}
             )
 
-    # Verify create was called normally
     props = mock_create_cls.call_args[0][0]
     assert props["sql"] == "SELECT col1 FROM t"
 
@@ -2153,7 +2377,6 @@ async def test_create_virtual_dataset_with_metrics_and_columns(
     # Verify existing metric is preserved with id and metric_name
     assert update_props["metrics"][0]["id"] == 100
     assert update_props["metrics"][0]["metric_name"] == "existing_m"
-    # Verify new metric is appended
     assert update_props["metrics"][1]["metric_name"] == "m1"
 
     assert "columns" in update_props
@@ -2161,7 +2384,6 @@ async def test_create_virtual_dataset_with_metrics_and_columns(
     # Verify existing column is preserved with id and column_name
     assert update_props["columns"][0]["id"] == 1
     assert update_props["columns"][0]["column_name"] == "col1"
-    # Verify new column is appended
     assert update_props["columns"][1]["column_name"] == "c1"
 
 
@@ -2195,7 +2417,13 @@ async def test_create_virtual_dataset_update_failure_rollback(
     if exception_to_raise == "DatasetUpdateFailedError":
         mock_update_instance.run.side_effect = DatasetUpdateFailedError()
     else:
-        mock_update_instance.run.side_effect = DatasetInvalidError()
+        from superset.commands.dataset.exceptions import (
+            DatasetColumnsExistsValidationError,
+        )
+
+        invalid_error = DatasetInvalidError()
+        invalid_error.append(DatasetColumnsExistsValidationError())
+        mock_update_instance.run.side_effect = invalid_error
     mock_update_cls = MagicMock(return_value=mock_update_instance)
 
     mock_delete_instance = MagicMock()
@@ -2230,19 +2458,20 @@ async def test_create_virtual_dataset_update_failure_rollback(
                 "create_virtual_dataset", {"request": request.model_dump()}
             )
 
-    # Verify create was called normally
     mock_create_cls.assert_called_once()
 
-    # Verify update was attempted
     mock_update_cls.assert_called_once()
     # Verify delete was called to rollback
     mock_delete_cls.assert_called_once_with([mock_dataset.id])
     mock_delete_instance.run.assert_called_once()
 
-    # Verify the error response
     data = json.loads(result.content[0].text)
     assert data["id"] is None
-    assert "creation rolled back" in data["error"]
+    if exception_to_raise == "DatasetInvalidError":
+        assert "columns" in data["error"]
+        assert "already exist" in data["error"]
+    else:
+        assert "creation rolled back" in data["error"]
 
 
 @pytest.mark.asyncio
@@ -2468,7 +2697,7 @@ class TestListDatasetsRequestWrapper:
         """Passing search/page/page_size as top-level kwargs raises a ToolError
         that specifically mentions the unexpected arguments.
 
-        This is the exact failure pattern from story #105712: LLMs call
+        This is the exact failure pattern seen in practice: LLMs call
         ``list_datasets(search=..., page=..., page_size=...)`` instead of
         ``list_datasets(request={...})``.
         """
@@ -2485,3 +2714,357 @@ class TestListDatasetsRequestWrapper:
             or "Unexpected" in error_text
             or "request" in error_text
         )
+
+
+@pytest.mark.asyncio
+async def test_description_discovery_uses_dao_search_and_exposes_alternatives(
+    mcp_server: fastmcp.FastMCP,
+) -> None:
+    """Description-only matches are candidates with explicit source identities."""
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+
+    from superset.connectors.sqla.models import SqlaTable
+    from superset.daos.dataset import DatasetDAO
+
+    engine = create_engine("sqlite://")
+    SqlaTable.__table__.create(engine)
+    with Session(engine) as session:
+        session.execute(
+            SqlaTable.__table__.insert(),
+            [
+                {
+                    "id": 1,
+                    "database_id": 1,
+                    "table_name": "events",
+                    "description": "Order fulfillment",
+                },
+                {
+                    "id": 2,
+                    "database_id": 1,
+                    "table_name": "shipments",
+                    "description": "Order history",
+                },
+                {
+                    "id": 3,
+                    "database_id": 1,
+                    "table_name": "private",
+                    "description": "Order details",
+                },
+                {
+                    "id": 4,
+                    "database_id": 1,
+                    "table_name": "unrelated",
+                    "description": None,
+                },
+            ],
+        )
+        session.commit()
+        # Keep the production DAO search and pagination; model an access filter
+        # that hides dataset 3 before either matching or counting.
+        with (
+            patch("superset.daos.base.db.session", session),
+            patch.object(
+                DatasetDAO,
+                "_apply_base_filter",
+                side_effect=lambda query, **kwargs: query.filter(SqlaTable.id != 3),
+            ),
+        ):
+            rows, count = DatasetDAO.list(
+                search="ORDER",
+                search_columns=["schema", "sql", "table_name", "description"],
+                columns=["id", "table_name", "description"],
+                order_column="id",
+                order_direction="asc",
+            )
+            assert count == 2
+            assert [row.id for row in rows] == [1, 2]
+            from superset.daos.base import ColumnOperator
+
+            # UUID union (including an inaccessible dataset) is intersected by
+            # the existing access filter before count and page boundaries.
+            identifiers = (
+                session.query(SqlaTable.uuid)
+                .filter(SqlaTable.id.in_([1, 3]))  # type: ignore[attr-defined]
+                .all()
+            )
+            scoped_rows, scoped_count = DatasetDAO.list(
+                search="Order",
+                search_columns=["description"],
+                columns=["id"],
+                column_operators=[
+                    ColumnOperator(
+                        col="uuid",
+                        opr="in",
+                        value=[str(row.uuid) for row in identifiers],
+                    )
+                ],
+                page_size=1,
+                page=1,
+            )
+            assert scoped_count == 1
+            assert scoped_rows == []
+            assert (
+                DatasetDAO.list(
+                    columns=["id"],
+                    column_operators=[ColumnOperator(col="uuid", opr="in", value=[])],
+                )[1]
+                == 0
+            )
+            for search in ("no matching description", "%", "_"):
+                assert (
+                    DatasetDAO.list(
+                        search=search,
+                        search_columns=["description"],
+                        columns=["id"],
+                    )[1]
+                    == 0
+                )
+
+    candidates = [create_mock_dataset(1, "events"), create_mock_dataset(2, "shipments")]
+    for candidate in candidates:
+        candidate.description = "Order fulfillment"
+    with patch.object(DatasetDAO, "list", return_value=(candidates, 2)) as listing:
+        async with Client(mcp_server) as client:
+            result = await client.call_tool(
+                "list_datasets", {"request": {"search": "Order"}}
+            )
+        data = json.loads(result.content[0].text)
+    from superset.mcp_service.common.schema_discovery import DATASET_SEARCH_COLUMNS
+
+    # The advertised substring-search columns are the ones actually searched.
+    # Complete UUIDs take the separate, portable exact-filter path below.
+    assert listing.call_args.kwargs["search_columns"] == DATASET_SEARCH_COLUMNS
+    assert "description" in DATASET_SEARCH_COLUMNS
+    assert "uuid" not in DATASET_SEARCH_COLUMNS
+    assert [(row["id"], row["table_name"]) for row in data["datasets"]] == [
+        (1, "events"),
+        (2, "shipments"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_uuid_search_uses_portable_exact_filter(
+    mcp_server: fastmcp.FastMCP,
+) -> None:
+    """A UUID-shaped search does not depend on engine-specific text casting."""
+    from superset.daos.dataset import DatasetDAO
+
+    identifier = "00000000-0000-0000-0000-000000000001"
+    with patch.object(DatasetDAO, "list", return_value=([], 0)) as listing:
+        async with Client(mcp_server) as client:
+            await client.call_tool(
+                "list_datasets",
+                {"request": {"search": identifier}},
+            )
+
+    kwargs = listing.call_args.kwargs
+    assert kwargs["search"] is None
+    assert [(op.col, op.opr, op.value) for op in kwargs["column_operators"]] == [
+        ("uuid", "eq", identifier)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_non_uuid_search_remains_substring_search(
+    mcp_server: fastmcp.FastMCP,
+) -> None:
+    """Ordinary search terms retain the generic discovery behavior."""
+    from superset.daos.dataset import DatasetDAO
+
+    with patch.object(DatasetDAO, "list", return_value=([], 0)) as listing:
+        async with Client(mcp_server) as client:
+            await client.call_tool(
+                "list_datasets",
+                {"request": {"search": "orders"}},
+            )
+
+    kwargs = listing.call_args.kwargs
+    assert kwargs["search"] == "orders"
+    assert kwargs["column_operators"] == []
+
+
+@pytest.mark.asyncio
+async def test_scoped_discovery_filters_before_pagination_without_echoing_scope(
+    mcp_server: fastmcp.FastMCP,
+) -> None:
+    """The routing filter reaches the DAO without leaking the allowlist back."""
+    from uuid import UUID
+
+    from superset.mcp_service.dataset_scope import DatasetScopeFilter
+
+    uid = UUID("00000000-0000-0000-0000-000000000001")
+    with (
+        patch.object(list_datasets_module, "get_dataset_scope", return_value={uid}),
+        patch("superset.daos.dataset.DatasetDAO.list", return_value=([], 0)) as listing,
+    ):
+        async with Client(mcp_server) as client:
+            result = await client.call_tool(
+                "list_datasets",
+                {
+                    "request": {
+                        "filters": [
+                            {"col": "table_name", "opr": "eq", "value": "events"}
+                        ],
+                        "page": 2,
+                        "page_size": 5,
+                    }
+                },
+            )
+        data = json.loads(result.content[0].text)
+
+    kwargs = listing.call_args.kwargs
+    # Caller filters stay caller filters; the scope rides along as a custom
+    # filter, which BaseDAO.list applies before it counts and pages.
+    assert [(op.col, op.opr, op.value) for op in kwargs["column_operators"]] == [
+        ("table_name", "eq", "events")
+    ]
+    scope_filter = kwargs["custom_filters"]["mcp_dataset_scope"]
+    assert isinstance(scope_filter._inner, DatasetScopeFilter)
+    assert scope_filter._value == {uid}
+    assert kwargs["page"] == 1
+
+    # The resolved allowlist may name datasets this caller cannot reach, so it
+    # must never be reflected back in the response.
+    assert data["filters_applied"] == [
+        {"col": "table_name", "opr": "eq", "value": "events"}
+    ]
+    assert str(uid) not in json.dumps(data)
+
+
+@pytest.mark.asyncio
+async def test_unscoped_discovery_adds_no_custom_filter(
+    mcp_server: fastmcp.FastMCP,
+) -> None:
+    """With the feature off, list_datasets queries exactly as it did before."""
+    with (
+        patch.object(list_datasets_module, "get_dataset_scope", return_value=None),
+        patch("superset.daos.dataset.DatasetDAO.list", return_value=([], 0)) as listing,
+    ):
+        async with Client(mcp_server) as client:
+            await client.call_tool("list_datasets", {"request": {}})
+    assert listing.call_args.kwargs["custom_filters"] is None
+
+
+def test_scope_filter_restricts_the_query_to_the_allowlist() -> None:
+    """The custom filter narrows to the allowlist against a real UUID column."""
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+
+    from superset.connectors.sqla.models import SqlaTable
+    from superset.mcp_service.dataset_scope import DatasetScopeFilter
+
+    engine = create_engine("sqlite://")
+    SqlaTable.__table__.create(engine)
+    with Session(engine) as session:
+        session.execute(
+            SqlaTable.__table__.insert(),
+            [
+                {"id": 1, "database_id": 1, "table_name": "events"},
+                {"id": 2, "database_id": 1, "table_name": "shipments"},
+            ],
+        )
+        session.commit()
+        allowed = session.query(SqlaTable.uuid).filter(SqlaTable.id == 1).scalar()
+        query = session.query(SqlaTable.id)
+        scope_filter = DatasetScopeFilter.__new__(DatasetScopeFilter)
+        assert [row.id for row in scope_filter.apply(query, frozenset({allowed}))] == [
+            1
+        ]
+        assert scope_filter.apply(query, frozenset()).count() == 0
+
+
+_LEAK_MARKER = "password=hunter2 host=db.internal"
+
+
+_TOOL_ERROR_CASES = pytest.mark.parametrize(
+    ("dao_target", "tool_name", "arguments", "summary", "raises"),
+    [
+        (
+            "superset.daos.dataset.DatasetDAO.find_by_id",
+            "get_dataset_info",
+            {"request": {"identifier": 1}},
+            "Failed to get dataset info",
+            False,
+        ),
+        (
+            "superset.daos.dataset.DatasetDAO.list",
+            "list_datasets",
+            {},
+            "Failed to list datasets",
+            True,
+        ),
+    ],
+)
+
+
+@_TOOL_ERROR_CASES
+@pytest.mark.asyncio
+async def test_tool_errors_hide_exception_text(
+    mcp_server, dao_target, tool_name, arguments, summary, raises
+):
+    """Exception text goes to the server log, never to the client."""
+    notifications: list[str] = []
+
+    async def log_handler(message: object) -> None:
+        notifications.append(str(getattr(message, "data", message)))
+
+    with patch(dao_target, side_effect=RuntimeError(_LEAK_MARKER)):
+        async with Client(mcp_server, log_handler=log_handler) as client:
+            if raises:
+                # The tool re-raises; rendering the raised error is the job
+                # of the error-handling middleware, not of the tool.
+                with pytest.raises(ToolError):
+                    await client.call_tool(tool_name, arguments)
+            else:
+                result = await client.call_tool(tool_name, arguments)
+                response = result.content[0].text
+                assert _LEAK_MARKER not in response
+                data = json.loads(response)
+                assert data["error_type"] == "InternalError"
+                assert data["error"].startswith(f"{summary}: ")
+                assert "logged on the server" in data["error"]
+
+    assert not any(_LEAK_MARKER in text for text in notifications)
+    assert any(
+        summary in text and "logged on the server" in text for text in notifications
+    )
+
+
+@pytest.mark.parametrize("guest", [False, True])
+@_TOOL_ERROR_CASES
+@pytest.mark.asyncio
+async def test_tool_errors_report_superset_message_to_signed_in_users_only(
+    mcp_server, dao_target, tool_name, arguments, summary, raises, guest
+):
+    """A Superset exception's message reaches signed-in users, not guests."""
+    notifications: list[str] = []
+
+    async def log_handler(message: object) -> None:
+        notifications.append(str(getattr(message, "data", message)))
+
+    with (
+        patch(dao_target, side_effect=CommandException(_LEAK_MARKER)),
+        patch(
+            "superset.utils.error_sanitization.is_sanitization_required",
+            return_value=guest,
+        ),
+    ):
+        async with Client(mcp_server, log_handler=log_handler) as client:
+            if raises:
+                with pytest.raises(ToolError):
+                    await client.call_tool(tool_name, arguments)
+                texts = list(notifications)
+            else:
+                result = await client.call_tool(tool_name, arguments)
+                data = json.loads(result.content[0].text)
+                assert data["error_type"] == "InternalError"
+                texts = [*notifications, data["error"]]
+
+    reported = [text for text in texts if summary in text]
+    assert reported
+    if guest:
+        assert not any(_LEAK_MARKER in text for text in texts)
+        assert all(str(GENERIC_ERROR_MESSAGE) in text for text in reported)
+    else:
+        assert all(f"{summary}: {_LEAK_MARKER}" in text for text in reported)

@@ -259,13 +259,17 @@ class TagRestApi(BaseSupersetModelRestApi):
             all_tagged_objects: set[tuple[str, int]] = set()
             all_skipped_tagged_objects: set[tuple[str, int]] = set()
             for tag in item.get("tags"):
-                tagged_item: dict[str, Any] = self.add_model_schema.load(
-                    {
-                        "name": tag.get("name"),
-                        "description": tag.get("description"),
-                        "objects_to_tag": tag.get("objects_to_tag"),
-                    }
-                )
+                # Only forward the fields the caller actually provided:
+                # ``objects_to_tag`` is optional, and passing it as an
+                # explicit ``None`` fails the load below because the field
+                # does not allow null values.
+                tag_payload: dict[str, Any] = {
+                    "name": tag.get("name"),
+                    "description": tag.get("description"),
+                }
+                if tag.get("objects_to_tag") is not None:
+                    tag_payload["objects_to_tag"] = tag["objects_to_tag"]
+                tagged_item: dict[str, Any] = self.add_model_schema.load(tag_payload)
                 (
                     objects_tagged,
                     objects_skipped,
@@ -484,6 +488,64 @@ class TagRestApi(BaseSupersetModelRestApi):
                 str(ex),
                 exc_info=True,
             )
+            return self.response_422(message=str(ex))
+
+    @expose("/<pk>", methods=("DELETE",))
+    @protect()
+    @safe
+    @statsd_metrics
+    @event_logger.log_this_with_context(
+        action=lambda self, *args, **kwargs: f"{self.__class__.__name__}.delete",
+        log_to_statsd=False,
+    )
+    def delete(self, pk: int) -> Response:
+        """Deletes a Tag
+        ---
+        delete:
+          description: >-
+            Delete a Tag by id. This will remove all tagged objects with
+            this tag.
+          parameters:
+          - in: path
+            schema:
+              type: integer
+            name: pk
+          responses:
+            200:
+              description: Tag deleted
+              content:
+                application/json:
+                  schema:
+                    type: object
+                    properties:
+                      message:
+                        type: string
+            401:
+              $ref: '#/components/responses/401'
+            403:
+              $ref: '#/components/responses/403'
+            404:
+              $ref: '#/components/responses/404'
+            422:
+              $ref: '#/components/responses/422'
+            500:
+              $ref: '#/components/responses/500'
+        """
+        # Overrides the FAB-generated single-object delete route (which would
+        # otherwise call self.datamodel.delete directly, bypassing
+        # DeleteTagsCommand's ownership and system-tag checks) so both the
+        # single-object and bulk-delete routes share the same validation.
+        tag = TagDAO.find_by_id(pk)
+        if not tag:
+            return self.response_404()
+        try:
+            DeleteTagsCommand([tag.name]).run()
+            return self.response(200, message="OK")
+        except TagNotFoundError:
+            return self.response_404()
+        except TagInvalidError as ex:
+            return self.response_422(message=ex.normalized_messages())
+        except TagDeleteFailedError as ex:
             return self.response_422(message=str(ex))
 
     @expose("/", methods=("DELETE",))

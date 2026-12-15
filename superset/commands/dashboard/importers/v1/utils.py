@@ -19,10 +19,14 @@ import logging
 from typing import Any
 
 from superset import db, security_manager
-from superset.commands.exceptions import ImportFailedError
-from superset.commands.importers.v1.utils import find_existing_for_import
+from superset.commands.exceptions import ForbiddenError, ImportFailedError
+from superset.commands.importers.v1.utils import (
+    apply_extra_import_fields,
+    find_existing_for_import,
+)
 from superset.daos.dashboard import DashboardDAO
 from superset.models.dashboard import Dashboard
+from superset.subjects.models import Subject
 from superset.utils import json
 from superset.utils.core import get_user
 
@@ -64,6 +68,29 @@ def build_uuid_to_id_map(position: dict[str, Any]) -> dict[str, int]:
     }
 
 
+def _resolve_target_dataset_id(
+    target: dict[str, Any],
+    dataset_info: dict[str, dict[str, Any]],
+    target_label: str,
+) -> None:
+    """Resolve a filter or control target's datasetUuid to its destination ID."""
+    dataset_uuid = target.pop("datasetUuid", None)
+    if not dataset_uuid:
+        return
+    if info := dataset_info.get(dataset_uuid):
+        target["datasetId"] = info["datasource_id"]
+    else:
+        # UUID present but unresolvable — remove stale integer ID
+        # so the filter/control fails visibly rather than binding to
+        # whatever dataset happens to own that ID in this environment
+        target.pop("datasetId", None)
+        logger.warning(
+            "%s references unknown dataset UUID %s; datasetId will not be restored",
+            target_label,
+            dataset_uuid,
+        )
+
+
 def update_id_refs(  # pylint: disable=too-many-locals  # noqa: C901
     config: dict[str, Any],
     chart_ids: dict[str, int],
@@ -83,40 +110,43 @@ def update_id_refs(  # pylint: disable=too-many-locals  # noqa: C901
     metadata = fixed.get("metadata", {})
     if "timed_refresh_immune_slices" in metadata:
         metadata["timed_refresh_immune_slices"] = [
-            id_map[old_id] for old_id in metadata["timed_refresh_immune_slices"]
+            new_id
+            for old_id in metadata["timed_refresh_immune_slices"]
+            if (new_id := _remap_legacy_chart_id(old_id, id_map)) is not None
         ]
 
     if "filter_scopes" in metadata:
         # in filter_scopes the key is the chart ID as a string; we need to update
         # them to be the new ID as a string:
         metadata["filter_scopes"] = {
-            str(id_map[int(old_id)]): columns
+            str(new_id): columns
             for old_id, columns in metadata["filter_scopes"].items()
-            if int(old_id) in id_map
+            if (new_id := _remap_legacy_chart_id(old_id, id_map)) is not None
         }
 
         # now update columns to use new IDs:
         for columns in metadata["filter_scopes"].values():
             for attributes in columns.values():
                 attributes["immune"] = [
-                    id_map[old_id]
+                    new_id
                     for old_id in attributes["immune"]
-                    if old_id in id_map
+                    if (new_id := _remap_legacy_chart_id(old_id, id_map)) is not None
                 ]
 
     if "expanded_slices" in metadata:
         metadata["expanded_slices"] = {
-            str(id_map[int(old_id)]): value
+            str(new_id): value
             for old_id, value in metadata["expanded_slices"].items()
+            if (new_id := _remap_legacy_chart_id(old_id, id_map)) is not None
         }
 
     if "default_filters" in metadata:
         default_filters = json.loads(metadata["default_filters"])
         metadata["default_filters"] = json.dumps(
             {
-                str(id_map[int(old_id)]): value
+                str(new_id): value
                 for old_id, value in default_filters.items()
-                if int(old_id) in id_map
+                if (new_id := _remap_legacy_chart_id(old_id, id_map)) is not None
             }
         )
 
@@ -132,15 +162,11 @@ def update_id_refs(  # pylint: disable=too-many-locals  # noqa: C901
             child["meta"]["chartId"] = chart_ids[child["meta"]["uuid"]]
 
     # fix native filter references
-    native_filter_configuration = fixed.get("metadata", {}).get(
-        "native_filter_configuration", []
-    )
-    for native_filter in native_filter_configuration:
-        targets = native_filter.get("targets", [])
-        for target in targets:
-            dataset_uuid = target.pop("datasetUuid", None)
-            if dataset_uuid:
-                target["datasetId"] = dataset_info[dataset_uuid]["datasource_id"]
+    for native_filter in (
+        fixed.get("metadata", {}).get("native_filter_configuration") or []
+    ):
+        for target in native_filter.get("targets") or []:
+            _resolve_target_dataset_id(target, dataset_info, "Native filter target")
 
         scope_excluded = native_filter.get("scope", {}).get("excluded", [])
         if scope_excluded:
@@ -154,29 +180,35 @@ def update_id_refs(  # pylint: disable=too-many-locals  # noqa: C901
                 charts_in_scope, id_map, uuid_to_new_id
             )
 
-    # fix display control dataset references
+    # fix display control references
     for customization in (
         fixed.get("metadata", {}).get("chart_customization_config") or []
     ):
         for target in customization.get("targets") or []:
-            dataset_uuid = target.pop("datasetUuid", None)
-            if dataset_uuid:
-                info = dataset_info.get(dataset_uuid)
-                if info:
-                    target["datasetId"] = info["datasource_id"]
-                else:
-                    # UUID present but unresolvable — remove stale integer ID
-                    # so the control fails visibly rather than binding to
-                    # whatever dataset happens to own that ID in this environment
-                    target.pop("datasetId", None)
-                    logger.warning(
-                        "Display control target references unknown dataset UUID %s; "
-                        "datasetId will not be restored",
-                        dataset_uuid,
-                    )
+            _resolve_target_dataset_id(target, dataset_info, "Display control target")
+
+        _update_cross_filter_scope(customization, id_map, uuid_to_new_id)
 
     fixed = update_cross_filter_scoping(fixed, id_map, uuid_to_new_id)
     return fixed
+
+
+def _remap_legacy_chart_id(old_id: Any, id_map: dict[int, int]) -> int | None:
+    """Map one legacy integer chart ID to its new ID, or ``None``.
+
+    The legacy metadata fields can hold a string rather than an int, or a key
+    that is not a chart ID at all, and can name a chart that is not in the
+    bundle: nothing prunes them when a chart is deleted or leaves a dashboard,
+    and a chart in the layout is skipped at import when its dataset is
+    unresolvable. Returning ``None`` lets the caller drop an unresolvable
+    reference rather than fail the whole import. The exporter coerces the same
+    fields the same way; see
+    ``superset.commands.dashboard.export._stabilize_chart_ids``.
+    """
+    try:
+        return id_map.get(int(old_id))
+    except (TypeError, ValueError):
+        return None
 
 
 def _remap_chart_ids(
@@ -207,6 +239,8 @@ def _update_cross_filter_scope(
     uuid_to_new_id: dict[str, int] | None = None,
 ) -> None:
     """Update scope.excluded and chartsInScope in a cross-filter configuration.
+
+    Display controls hold their scope in the same two fields, so they share this.
 
     Imported dashboard metadata is loosely validated, so malformed payloads may
     supply ``null`` or non-dict values where a cross-filter config is expected.
@@ -277,6 +311,7 @@ def import_dashboard(  # noqa: C901
     config: dict[str, Any],
     overwrite: bool = False,
     ignore_permissions: bool = False,
+    default_viewers: list[Subject] | None = None,
 ) -> Dashboard:
     """Import a dashboard from a config dict, handling existing matches.
 
@@ -322,7 +357,27 @@ def import_dashboard(  # noqa: C901
     # overwrite branches below are intentionally skipped because the caller has
     # already established trust at the command level.
     user = get_user()
-    if existing := find_existing_for_import(Dashboard, config["uuid"]):
+    existing = find_existing_for_import(Dashboard, config["uuid"])
+    if not existing and (incoming_slug := config.get("slug")) is not None:
+        # ``Dashboard.import_from_dict`` matches an existing row on any of the
+        # model's unique constraints, which include ``slug`` as well as
+        # ``uuid``. A config carrying a fresh UUID but a slug that already
+        # belongs to an active dashboard would therefore be matched-and-updated
+        # by slug, without passing through the permission gate below (which only
+        # ran on a UUID match). Resolve that slug collision to the existing
+        # dashboard here so the same overwrite gate applies; align the UUID so
+        # the subsequent import updates that row deterministically.
+        existing = (
+            db.session.query(Dashboard)
+            .filter(
+                Dashboard.slug == incoming_slug,
+                Dashboard.deleted_at.is_(None),
+            )
+            .one_or_none()
+        )
+        if existing:
+            config["uuid"] = str(existing.uuid)
+    if existing:
         if existing.deleted_at is not None:
             # RESTORE path — re-importing a soft-deleted UUID is an implicit
             # restore-with-update, a distinct operation from overwriting an
@@ -332,7 +387,7 @@ def import_dashboard(  # noqa: C901
                 # without write permission — that would let a dependent import
                 # (e.g. a dashboard zip referencing this dashboard) reattach to
                 # a deleted dashboard.
-                raise ImportFailedError(
+                raise ForbiddenError(
                     "Dashboard was deleted and re-import requires can_write "
                     "permission to restore it"
                 )
@@ -347,7 +402,7 @@ def import_dashboard(  # noqa: C901
                     and not security_manager.is_admin()
                 )
             ):
-                raise ImportFailedError(
+                raise ForbiddenError(
                     "A dashboard already exists and user doesn't have "
                     "permissions to restore it"
                 )
@@ -416,13 +471,13 @@ def import_dashboard(  # noqa: C901
                     and not security_manager.is_admin()
                 )
             ):
-                raise ImportFailedError(
+                raise ForbiddenError(
                     "A dashboard already exists and user doesn't have "
                     "permissions to overwrite it"
                 )
             config["id"] = existing.id
     elif not can_write:
-        raise ImportFailedError(
+        raise ForbiddenError(
             "Dashboard doesn't exist and user doesn't "
             "have permission to create dashboards"
         )
@@ -444,15 +499,31 @@ def import_dashboard(  # noqa: C901
             except TypeError:
                 logger.info("Unable to encode `%s` field: %s", key, value)
 
+    extra = config.pop("extra", None)
     dashboard = Dashboard.import_from_dict(config, recursive=False)
     if dashboard.id is None:
         db.session.flush()
 
     if not existing and user:
-        from superset.subjects.utils import get_user_subject
+        from superset.subjects.utils import (
+            get_default_viewers_for_new_asset,
+            get_user_subject,
+        )
 
         subj = get_user_subject(user.id)
         if subj and subj not in dashboard.editors:
             dashboard.editors.append(subj)
+        # Resolved once by bulk importers and passed in; recomputed here only
+        # for direct callers that omit it (one membership query per asset).
+        viewers = (
+            default_viewers
+            if default_viewers is not None
+            else get_default_viewers_for_new_asset(user.id)
+        )
+        for viewer in viewers:
+            if viewer not in dashboard.viewers:
+                dashboard.viewers.append(viewer)
+
+    apply_extra_import_fields(dashboard, "dashboard", extra)
 
     return dashboard

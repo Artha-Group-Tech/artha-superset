@@ -14,16 +14,32 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
+from collections.abc import Iterator
 from unittest.mock import MagicMock, patch
 
 import pytest
 from marshmallow import ValidationError
+from sqlalchemy.exc import IntegrityError
 
 from superset.commands.security.create import CreateRLSRuleCommand
 from superset.commands.security.delete import DeleteRLSRuleCommand
 from superset.commands.security.exceptions import RLSDatasourceForbiddenError
 from superset.commands.security.update import UpdateRLSRuleCommand
 from superset.utils.core import RowLevelSecurityFilterType
+
+
+@pytest.fixture(autouse=True)
+def _rule_tables_from_mock() -> Iterator[None]:
+    """Serve a mocked rule's bindings from its ``tables`` attribute.
+
+    The lookup that includes archived datasets runs against a real ORM in
+    ``rls_archived_tables_test.py``.
+    """
+    with patch(
+        "superset.daos.security.RLSDAO.get_tables",
+        side_effect=lambda rule: rule.tables,
+    ):
+        yield
 
 
 def _mock_tables(*table_ids: int) -> list[MagicMock]:
@@ -93,18 +109,159 @@ def test_create_rls_rule_forbidden_if_any_datasource_denied() -> None:
 
 
 def test_create_regular_rls_rule_requires_subjects() -> None:
-    command = CreateRLSRuleCommand(
-        {
-            "filter_type": RowLevelSecurityFilterType.REGULAR.value,
-            "tables": [1],
-            "subjects": [],
-        }
-    )
+    tables = _mock_tables(1)
 
-    with pytest.raises(ValidationError) as exc:
-        command.validate()
+    with (
+        _patch_query("superset.commands.security.create", tables),
+        patch(
+            "superset.commands.security.utils.security_manager.can_access_datasource",
+            return_value=True,
+        ),
+    ):
+        command = CreateRLSRuleCommand(
+            {
+                "filter_type": RowLevelSecurityFilterType.REGULAR.value,
+                "tables": [1],
+                "subjects": [],
+            }
+        )
+
+        with pytest.raises(ValidationError) as exc:
+            command.validate()
 
     assert "subjects" in exc.value.messages
+
+
+def test_create_rls_rule_rejects_duplicate_name() -> None:
+    tables = _mock_tables(1)
+
+    with (
+        _patch_query("superset.commands.security.create", tables),
+        patch(
+            "superset.commands.security.utils.security_manager.can_access_datasource",
+            return_value=True,
+        ),
+        patch(
+            "superset.commands.security.create.RLSDAO.validate_uniqueness",
+            return_value=False,
+        ) as validate_uniqueness,
+    ):
+        command = CreateRLSRuleCommand({"name": "dup", "tables": [1], "subjects": []})
+        with pytest.raises(ValidationError) as exc:
+            command.validate()
+
+    validate_uniqueness.assert_called_once_with("dup")
+    assert "name" in exc.value.messages
+
+
+def test_create_rls_rule_allows_unique_name() -> None:
+    tables = _mock_tables(1)
+
+    with (
+        _patch_query("superset.commands.security.create", tables),
+        patch(
+            "superset.commands.security.create.RLSDAO.validate_uniqueness",
+            return_value=True,
+        ),
+        patch(
+            "superset.commands.security.utils.security_manager.can_access_datasource",
+            return_value=True,
+        ),
+    ):
+        command = CreateRLSRuleCommand(
+            {"name": "unique", "tables": [1], "subjects": []}
+        )
+        command.validate()
+
+
+def test_create_rls_rule_translates_concurrent_duplicate_name() -> None:
+    """A unique-constraint violation surfaced at flush time (e.g. from a
+    concurrent request that slipped past the preflight check) must be
+    translated into the same descriptive validation error, not left as an
+    opaque database error.
+    """
+    command = CreateRLSRuleCommand({"name": "dup", "tables": [1], "subjects": []})
+
+    with (
+        patch.object(command, "validate"),
+        patch("superset.commands.security.create.RLSDAO.create"),
+        patch(
+            "superset.commands.security.create.db.session.flush",
+            side_effect=IntegrityError("stmt", {}, Exception("duplicate name")),
+        ),
+    ):
+        with pytest.raises(ValidationError) as exc:
+            command.run.__wrapped__(command)
+
+    assert "name" in exc.value.messages
+
+
+def test_update_rls_rule_translates_concurrent_duplicate_name() -> None:
+    """Same as the create-command race, but for the update path."""
+    command = UpdateRLSRuleCommand(1, {"name": "dup"})
+    command._model = MagicMock()
+
+    with (
+        patch.object(command, "validate"),
+        patch("superset.commands.security.update.RLSDAO.update"),
+        patch(
+            "superset.commands.security.update.db.session.flush",
+            side_effect=IntegrityError("stmt", {}, Exception("duplicate name")),
+        ),
+    ):
+        with pytest.raises(ValidationError) as exc:
+            command.run.__wrapped__(command)
+
+    assert "name" in exc.value.messages
+
+
+def test_update_rls_rule_rejects_duplicate_name() -> None:
+    rule = MagicMock()
+    rule.id = 1
+
+    with (
+        patch(
+            "superset.commands.security.update.RLSDAO.find_by_id",
+            return_value=rule,
+        ),
+        patch(
+            "superset.commands.security.update.RLSDAO.validate_uniqueness",
+            return_value=False,
+        ) as validate_uniqueness,
+    ):
+        command = UpdateRLSRuleCommand(1, {"name": "dup"})
+        with pytest.raises(ValidationError) as exc:
+            command.validate()
+
+    # The rule being updated is excluded from the uniqueness check.
+    validate_uniqueness.assert_called_once_with("dup", 1)
+    assert "name" in exc.value.messages
+
+
+def test_update_rls_rule_allows_unchanged_name() -> None:
+    """Saving a rule without renaming it must not be rejected as a duplicate."""
+    rule = MagicMock()
+    rule.id = 1
+    rule.tables = _mock_tables(1)
+
+    with (
+        patch(
+            "superset.commands.security.update.RLSDAO.find_by_id",
+            return_value=rule,
+        ),
+        patch(
+            "superset.commands.security.update.RLSDAO.validate_uniqueness",
+            return_value=True,
+        ) as validate_uniqueness,
+        patch(
+            "superset.commands.security.utils.security_manager.can_access_datasource",
+            return_value=True,
+        ),
+    ):
+        command = UpdateRLSRuleCommand(1, {"name": "same"})
+        command.validate()
+
+    validate_uniqueness.assert_called_once_with("same", 1)
 
 
 def test_update_rls_rule_forbidden_when_no_datasource_access() -> None:
@@ -182,6 +339,10 @@ def test_update_rls_rule_partial_update_preserves_tables_and_subjects() -> None:
         patch(
             "superset.commands.security.update.populate_subject_list",
         ) as populate_subject_list,
+        patch(
+            "superset.commands.security.update.RLSDAO.validate_uniqueness",
+            return_value=True,
+        ),
         patch("superset.commands.security.update.db.session.query") as query,
         patch(
             "superset.commands.security.utils.security_manager.can_access_datasource",
@@ -241,6 +402,10 @@ def test_update_rls_rule_partial_update_enforces_access_on_existing_tables() -> 
             "superset.commands.security.update.RLSDAO.find_by_id",
             return_value=rule,
         ),
+        patch(
+            "superset.commands.security.update.RLSDAO.validate_uniqueness",
+            return_value=True,
+        ),
         patch("superset.commands.security.update.db.session.query") as query,
         patch(
             "superset.commands.security.utils.security_manager.can_access_datasource",
@@ -256,16 +421,43 @@ def test_update_rls_rule_partial_update_enforces_access_on_existing_tables() -> 
     query.assert_not_called()
 
 
+def test_update_rls_rule_forbidden_when_retargeting_away_from_denied_tables() -> None:
+    """Rebinding a rule to accessible tables still requires its current ones.
+
+    Otherwise a caller could lift a filter from a datasource they cannot access
+    by replacing the rule's tables with tables they can access.
+    """
+    denied, granted = _mock_tables(1, 2)
+    rule = MagicMock()
+    rule.tables = [denied]
+    with (
+        _patch_query("superset.commands.security.update", [granted]),
+        patch(
+            "superset.commands.security.update.RLSDAO.find_by_id",
+            return_value=rule,
+        ),
+        patch(
+            "superset.commands.security.utils.security_manager.can_access_datasource",
+            side_effect=lambda datasource: datasource is granted,
+        ),
+    ):
+        command = UpdateRLSRuleCommand(1, {"tables": [2]})
+        with pytest.raises(RLSDatasourceForbiddenError):
+            command.validate()
+
+
 def test_delete_rls_rule_forbidden_when_no_datasource_access() -> None:
     tables = _mock_tables(1)
-    rule = MagicMock()
-    rule.tables = tables
 
     with (
         patch(
             "superset.commands.security.delete.RLSDAO.find_by_ids",
-            return_value=[rule],
+            return_value=[MagicMock()],
         ),
+        patch(
+            "superset.commands.security.delete.RLSDAO.find_tables",
+            return_value=tables,
+        ) as find_tables,
         patch(
             "superset.commands.security.utils.security_manager.can_access_datasource",
             return_value=False,
@@ -275,19 +467,22 @@ def test_delete_rls_rule_forbidden_when_no_datasource_access() -> None:
         with pytest.raises(RLSDatasourceForbiddenError):
             command.validate()
 
+    find_tables.assert_called_once_with([1])
     can_access.assert_called_once_with(datasource=tables[0])
 
 
 def test_delete_rls_rule_allowed_when_datasource_access() -> None:
     tables = _mock_tables(1, 2)
-    rule = MagicMock()
-    rule.tables = tables
 
     with (
         patch(
             "superset.commands.security.delete.RLSDAO.find_by_ids",
-            return_value=[rule],
+            return_value=[MagicMock()],
         ),
+        patch(
+            "superset.commands.security.delete.RLSDAO.find_tables",
+            return_value=tables,
+        ) as find_tables,
         patch(
             "superset.commands.security.utils.security_manager.can_access_datasource",
             return_value=True,
@@ -297,4 +492,5 @@ def test_delete_rls_rule_allowed_when_datasource_access() -> None:
         command.validate()
 
     # Access is checked for every datasource referenced by the rule.
+    find_tables.assert_called_once_with([1])
     assert can_access.call_count == 2

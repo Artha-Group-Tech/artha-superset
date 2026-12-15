@@ -43,6 +43,7 @@ const d3Formatted: [string, string][] = [
   '.2%',
   '.3%',
   '.4r',
+  ',.0f',
   ',.1f',
   ',.2f',
   ',.3f',
@@ -68,6 +69,11 @@ export const D3_FORMAT_OPTIONS: [string, string][] = [
     'MEMORY_TRANSFER_RATE_BINARY',
     t('Memory transfer rate in bytes - binary (1024B => 1KiB/s)'),
   ],
+  ['NETWORK_THROUGHPUT', t('Network throughput in bits/s (1000000 => 1Mbps)')],
+  [
+    'NETWORK_THROUGHPUT_FROM_BYTES',
+    t('Network throughput in bytes/s as bits (1000000 => 8Mbps)'),
+  ],
   ['LENGTH', t('Length in m (12345m => 12.35km)')],
   ['LENGTH_CM_KM', t('Length in cm (12345678cm => 123.46km)')],
   ['LENGTH_CM_M', t('Length in cm (12345cm => 123.45m)')],
@@ -88,5 +94,5 @@ export const D3_TIME_FORMAT_OPTIONS: [string, string][] = [
   ['%H:%M:%S', '%H:%M:%S | 01:32:10'],
 ];
 
-export const DEFAULT_NUMBER_FORMAT = D3_FORMAT_OPTIONS[0][0];
-export const DEFAULT_TIME_FORMAT = D3_TIME_FORMAT_OPTIONS[0][0];
+export const [[DEFAULT_NUMBER_FORMAT]] = D3_FORMAT_OPTIONS;
+export const [[DEFAULT_TIME_FORMAT]] = D3_TIME_FORMAT_OPTIONS;

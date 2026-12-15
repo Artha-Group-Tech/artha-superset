@@ -16,10 +16,17 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import { render, waitFor } from '../../../../spec/helpers/testing-library';
 import type { EChartsCoreOption } from 'echarts/core';
-import Echart, { isReportScreenshotMode } from './Echart';
+import { supersetTheme } from '@apache-superset/core/theme';
+import { AntdThemeProvider } from '@superset-ui/core/components';
+import { render, waitFor } from '../../../../spec/helpers/testing-library';
+import Echart, {
+  ECHARTS_HOST_CLASS,
+  ECHARTS_RENDER_FINISHED_CLASS,
+  isReportScreenshotMode,
+} from './Echart';
 import type { EchartsProps } from '../types';
+import { ChartLegendNamesContext } from './ChartLegendNamesContext';
 
 type Handler = (params: unknown) => void;
 type Listener = {
@@ -69,6 +76,7 @@ jest.mock('echarts/core', () => ({
 jest.mock('echarts/charts', () => ({
   BarChart: 'BarChart',
   BoxplotChart: 'BoxplotChart',
+  CandlestickChart: 'CandlestickChart',
   CustomChart: 'CustomChart',
   FunnelChart: 'FunnelChart',
   GaugeChart: 'GaugeChart',
@@ -155,6 +163,23 @@ beforeEach(() => {
   });
 });
 
+test('reports distinct legend names even when the native legend is hidden', () => {
+  const reportLegendNames = jest.fn();
+
+  render(
+    <ChartLegendNamesContext.Provider value={reportLegendNames}>
+      {renderEchart({
+        echartOptions: {
+          legend: { show: false, data: ['West', { name: 'East' }, 'West'] },
+        },
+      })}
+    </ChartLegendNamesContext.Provider>,
+    { useRedux: true, initialState },
+  );
+
+  expect(reportLegendNames).toHaveBeenLastCalledWith(['West', 'East']);
+});
+
 test('replaces stale query event handlers without clearing regular event handlers', async () => {
   const regularClickHandler = jest.fn();
   const firstQueryHandler = jest.fn();
@@ -237,7 +262,8 @@ test('replaces stale query event handlers without clearing regular event handler
 });
 
 test.each([
-  // Report/thumbnail screenshots render in standalone "true" (charts) or 3 (reports)
+  // Report/thumbnail captures use standalone=3; "true" is the legacy capture
+  // value and stays supported for links created before numeric modes existed
   ['true', true],
   ['3', true],
   // Live embeds use 1/2 and must keep animation
@@ -271,4 +297,111 @@ test('keeps animation enabled when not in report screenshot mode', async () => {
 
   const lastOptions = mockChart.setOption.mock.calls.at(-1)?.[0];
   expect(lastOptions.animation).not.toBe(false);
+});
+
+test('tags the ECharts canvas host with the readiness-gate class', async () => {
+  const { container } = render(renderEchart(), {
+    initialState,
+    useRedux: true,
+  });
+  await waitFor(() => expect(mockChart.setOption).toHaveBeenCalled());
+  expect(container.querySelector(`.${ECHARTS_HOST_CLASS}`)).not.toBeNull();
+});
+
+test('marks the host painted only on the ECharts `finished` event', async () => {
+  const { container } = render(renderEchart(), {
+    initialState,
+    useRedux: true,
+  });
+  await waitFor(() => expect(mockChart.setOption).toHaveBeenCalled());
+
+  const host = container.querySelector(`.${ECHARTS_HOST_CLASS}`) as HTMLElement;
+  expect(host).not.toBeNull();
+
+  // `setOption` ran during mount, which clears the marker; `finished` has not
+  // fired yet, so the host must NOT be flagged as painted.
+  expect(host).not.toHaveClass(ECHARTS_RENDER_FINISHED_CLASS);
+
+  // Simulate ECharts completing its draw -> the host is flagged painted.
+  trigger('finished');
+  expect(host).toHaveClass(ECHARTS_RENDER_FINISHED_CLASS);
+});
+
+test('draws axis and split lines with 3:1 non-text contrast', async () => {
+  render(
+    renderEchart({
+      echartOptions: {
+        xAxis: { type: 'category' },
+        yAxis: { type: 'value' },
+        series: [],
+      } as EChartsCoreOption,
+    }),
+    { initialState, useRedux: true },
+  );
+
+  await waitFor(() => expect(mockChart.setOption).toHaveBeenCalled());
+
+  const lastOptions = mockChart.setOption.mock.calls.at(-1)?.[0];
+  ['xAxis', 'yAxis'].forEach(axis => {
+    expect(lastOptions[axis].axisLine.lineStyle.color).toBe(
+      supersetTheme.colorTextTertiary,
+    );
+    expect(lastOptions[axis].splitLine.lineStyle.color).toBe(
+      supersetTheme.colorTextTertiary,
+    );
+  });
+});
+
+test("keeps a theme's own colorSplit on axis and split lines", async () => {
+  render(
+    <AntdThemeProvider theme={{ token: { colorSplit: '#ff0000' } }}>
+      {renderEchart({
+        echartOptions: {
+          xAxis: { type: 'category' },
+          yAxis: { type: 'value' },
+          series: [],
+        } as EChartsCoreOption,
+      })}
+    </AntdThemeProvider>,
+    { initialState, useRedux: true },
+  );
+
+  await waitFor(() => expect(mockChart.setOption).toHaveBeenCalled());
+
+  const lastOptions = mockChart.setOption.mock.calls.at(-1)?.[0];
+  ['xAxis', 'yAxis'].forEach(axis => {
+    expect(lastOptions[axis].axisLine.lineStyle.color).toBe('#ff0000');
+    expect(lastOptions[axis].splitLine.lineStyle.color).toBe('#ff0000');
+  });
+});
+
+test('applies axis contrast defaults to each entry of array-shaped axes', async () => {
+  render(
+    renderEchart({
+      echartOptions: {
+        xAxis: { type: 'category' },
+        yAxis: [
+          { type: 'value' },
+          { type: 'value', axisLine: { lineStyle: { color: '#00ff00' } } },
+        ],
+        series: [],
+      } as EChartsCoreOption,
+    }),
+    { initialState, useRedux: true },
+  );
+
+  await waitFor(() => expect(mockChart.setOption).toHaveBeenCalled());
+
+  const lastOptions = mockChart.setOption.mock.calls.at(-1)?.[0];
+  const { yAxis } = lastOptions;
+  expect(yAxis).toHaveLength(2);
+  expect(yAxis[0].axisLine.lineStyle.color).toBe(
+    supersetTheme.colorTextTertiary,
+  );
+  expect(yAxis[1].axisLine.lineStyle.color).toBe('#00ff00');
+  yAxis.forEach((axis: any) => {
+    expect(axis.splitLine.lineStyle.color).toBe(
+      supersetTheme.colorTextTertiary,
+    );
+  });
 });

@@ -16,13 +16,17 @@
 # under the License.
 from __future__ import annotations
 
+import base64
 import copy
 import functools
 import logging
 import os
+import re
 import traceback
+import unicodedata
 from datetime import datetime
 from typing import Any, Callable, cast
+from urllib.parse import quote, SplitResult, urlsplit
 
 from flask import (
     abort,
@@ -53,28 +57,37 @@ from superset import (
     is_feature_enabled,
     security_manager,
 )
+from superset.commands.deletion_retention.window import resolve_retention_window
 from superset.config import _THEME_DARK_BASE, _THEME_DEFAULT_BASE
 from superset.connectors.sqla import models
 from superset.daos.theme import ThemeDAO
+from superset.dashboards.excel_export.storage import is_background_export_available
 from superset.db_engine_specs import get_available_engine_specs
 from superset.db_engine_specs.gsheets import GSheetsEngineSpec
 from superset.extensions import cache_manager
+from superset.integrations.teams.destinations import configured_teams
 from superset.models.core import Theme as ThemeModel
 from superset.reports.models import ReportRecipientType
+from superset.security import password_recovery
 from superset.superset_typing import FlaskResponse
 from superset.themes.types import Theme, ThemeMode
 from superset.themes.utils import (
+    enforce_theme_algorithm,
     is_valid_theme,
 )
-from superset.translations.utils import get_language_pack
+from superset.translations.utils import get_language_pack_version
 from superset.utils import core as utils, json
+from superset.utils.file import sanitize_title
 from superset.utils.filters import get_dataset_access_filters
 from superset.utils.version import get_version_metadata, visible_version_metadata
 from superset.views.error_handling import json_error_response
+from superset.websocket.permissions import can_access_realtime_notifications
 
 from .utils import bootstrap_user_data, get_config_value
 
 FRONTEND_CONF_KEYS = (
+    "SEMANTIC_LAYER_DOCUMENTATION_URL",
+    "AUTH_ROLE_ADMIN",
     "SUPERSET_WEBSERVER_TIMEOUT",
     "SUPERSET_DASHBOARD_POSITION_DATA_LIMIT",
     "SUPERSET_DASHBOARD_PERIODICAL_REFRESH_LIMIT",
@@ -87,12 +100,17 @@ FRONTEND_CONF_KEYS = (
     "SQLLAB_SAVE_WARNING_MESSAGE",
     "SQLLAB_DEFAULT_DBID",
     "DISPLAY_MAX_ROW",
-    "GLOBAL_ASYNC_QUERIES_TRANSPORT",
+    "REQUIRE_DOWNLOAD_REASON",
     "GLOBAL_ASYNC_QUERIES_POLLING_DELAY",
+    "CANVAS_DRAFT_POLL_INTERVAL",
+    "GLOBAL_ASYNC_QUERIES_POLLING_MAX_DELAY",
+    "GLOBAL_ASYNC_QUERIES_POLLING_STALE_TIMEOUT",
+    "GLOBAL_ASYNC_QUERIES_DEFAULT",
+    "WEBSOCKET_ENABLE",
+    "WEBSOCKET_URL",
     "SQL_VALIDATORS_BY_ENGINE",
     "SQLALCHEMY_DOCS_URL",
     "SQLALCHEMY_DISPLAY_TEXT",
-    "GLOBAL_ASYNC_QUERIES_WEBSOCKET_URL",
     "DASHBOARD_AUTO_REFRESH_MODE",
     "DASHBOARD_AUTO_REFRESH_INTERVALS",
     "DASHBOARD_VIRTUALIZATION",
@@ -112,6 +130,7 @@ FRONTEND_CONF_KEYS = (
     "ALERT_REPORTS_DEFAULT_CRON_VALUE",
     "ALERT_REPORTS_DEFAULT_RETENTION",
     "ALERT_REPORTS_DEFAULT_WORKING_TIMEOUT",
+    "ALERT_REPORTS_RUN_AS_TOOLTIP",
     "NATIVE_FILTER_DEFAULT_ROW_LIMIT",
     "SUPERSET_CLIENT_RETRY_ATTEMPTS",
     "SUPERSET_CLIENT_RETRY_DELAY",
@@ -126,9 +145,11 @@ FRONTEND_CONF_KEYS = (
     "TABLE_VIZ_MAX_ROW_SERVER",
     "MAPBOX_API_KEY",
     "DEFAULT_MAP_RENDERER",
+    "DECK_MULTI_MAX_SLICES",
     "CSV_STREAMING_ROW_THRESHOLD",
     "EMBEDDED_DISABLE_PERMALINK_ORIGIN_REWRITE",
     "SCARF_ANALYTICS",
+    "ENCRYPTED_EXTRA_HINT_CHARS",
 )
 
 logger = logging.getLogger(__name__)
@@ -160,10 +181,28 @@ def data_payload_response(payload_json: str, has_error: bool = False) -> FlaskRe
 def generate_download_headers(
     extension: str, filename: str | None = None
 ) -> dict[str, Any]:
-    filename = filename if filename else datetime.now().strftime("%Y%m%d_%H%M%S")
-    content_disp = f"attachment; filename={filename}.{extension}"
-    headers = {"Content-Disposition": content_disp}
-    return headers
+    raw_name = filename if filename else datetime.now().strftime("%Y%m%d_%H%M%S")
+    # Strip C0/C1 control characters (including CR/LF) to prevent header injection.
+    clean_name = sanitize_title(raw_name) or "export"
+    full_name = f"{clean_name}.{extension}"
+
+    if full_name.isascii():
+        quoted_name = full_name.replace("\\", "\\\\").replace('"', '\\"')
+        content_disp = f'attachment; filename="{quoted_name}"'
+    else:
+        normalized = unicodedata.normalize("NFKD", clean_name)
+        ascii_fallback = (
+            normalized.encode("ascii", "ignore").decode("ascii").strip() or "export"
+        )
+        quoted_fallback = f"{ascii_fallback}.{extension}".replace("\\", "\\\\").replace(
+            '"', '\\"'
+        )
+        utf8_name = quote(full_name, safe="")
+        content_disp = (
+            f"attachment; filename=\"{quoted_fallback}\"; filename*=UTF-8''{utf8_name}"
+        )
+
+    return {"Content-Disposition": content_disp}
 
 
 def deprecated(
@@ -281,6 +320,9 @@ def get_environment_tag() -> dict[str, Any]:
 
 
 def menu_data(user: User) -> dict[str, Any]:
+    # The archived view inherits BaseSupersetView from this module.
+    from superset.views.archived_assets import can_access_recently_archived
+
     languages = {
         lang: {**appbuilder.languages[lang], "url": appbuilder.get_url_for_locale(lang)}
         for lang in appbuilder.languages
@@ -312,6 +354,7 @@ def menu_data(user: User) -> dict[str, Any]:
         },
         "environment_tag": get_environment_tag(),
         "navbar_right": {
+            "can_access_recently_archived": can_access_recently_archived(),
             # show the watermark if the default app icon has been overridden
             "show_watermark": ("superset-logo-horiz" not in appbuilder.app_icon),
             "bug_report_url": app.config["BUG_REPORT_URL"],
@@ -410,14 +453,23 @@ def get_theme_bootstrap_data() -> dict[str, Any]:
     if enable_ui_admin:
         # Try to load themes from database
         default_theme_model = ThemeDAO.find_system_default()
-        dark_theme_model = ThemeDAO.find_system_dark()
 
         # Parse theme JSON from database models
         default_theme = _load_theme_from_model(
             default_theme_model, config_theme_default, ThemeMode.DEFAULT
         )
-        dark_theme = _load_theme_from_model(
-            dark_theme_model, config_theme_dark, ThemeMode.DARK
+        # Leaving ``THEME_DARK`` unset (``None``, or empty like every other
+        # theme slot in this module) is the documented way to force a single
+        # theme on all users, so it also has to win over a system dark theme set
+        # through the UI: the frontend derives "dark mode is unavailable" from an
+        # empty dark slot, and a leftover system dark theme would otherwise keep
+        # the theme mode selector and OS preference detection alive.
+        dark_theme = (
+            _load_theme_from_model(
+                ThemeDAO.find_system_dark(), config_theme_dark, ThemeMode.DARK
+            )
+            if config_theme_dark
+            else None
         )
     else:
         # UI theme administration disabled - use config-based themes
@@ -427,6 +479,11 @@ def get_theme_bootstrap_data() -> dict[str, Any]:
     # Process and validate themes
     default_theme = _process_theme(default_theme, ThemeMode.DEFAULT)
     dark_theme = _process_theme(dark_theme, ThemeMode.DARK)
+
+    # Force each theme to carry the algorithm of the slot it fills, so a light
+    # theme assigned to the dark slot (or vice versa) still renders consistently
+    default_theme = enforce_theme_algorithm(default_theme, ThemeMode.DEFAULT)
+    dark_theme = enforce_theme_algorithm(dark_theme, ThemeMode.DARK)
 
     return {
         "theme": {
@@ -492,9 +549,82 @@ def _get_user_subject_id(user_id: int | None) -> int | None:
 def _get_frontend_config_value(key: str) -> Any:
     """Get frontend config value, converting sets to lists for JSON compatibility."""
     val = app.config.get(key)
+    if key == "SEMANTIC_LAYER_DOCUMENTATION_URL":
+        return _semantic_layer_documentation_url(val)
     if isinstance(val, set):
         return list(val)
     return val
+
+
+def _semantic_layer_documentation_url(value: object) -> str | None:
+    """Expose only absolute HTTP(S) setup links without URL credentials."""
+    if value is None:
+        return None
+    if isinstance(value, str) and value and not re.search(r"[\s\x00-\x1f\x7f]", value):
+        try:
+            parsed: SplitResult = urlsplit(value)
+            port: int | None = parsed.port
+            if (
+                parsed.scheme.lower() in ("http", "https")
+                and parsed.hostname
+                and parsed.username is None
+                and parsed.password is None
+                and (port is None or port > 0)
+            ):
+                return value
+        except ValueError:
+            pass
+    logger.warning("Dropped invalid SEMANTIC_LAYER_DOCUMENTATION_URL")
+    return None
+
+
+def _soft_delete_conf() -> dict[str, Any]:
+    """Return the retention window to advertise to the client, if any.
+
+    Resolved rather than read from config: an operator can change the window at
+    runtime with ``superset deletion-retention set_window``, which persists to
+    a shared key taking precedence over the config seed unless an authoritative
+    host policy is installed. Passing the config
+    value through would tell users they have longer to recover an object than
+    the purge task will actually allow.
+
+    An empty mapping means "say nothing about a window" — either the feature is
+    off, so no deployment pays for a lookup it cannot use, or the lookup failed.
+    A display detail must never be the reason a page fails to bootstrap.
+    """
+    if not is_feature_enabled("SOFT_DELETE"):
+        return {}
+    try:
+        return {"SOFT_DELETE_RETENTION_DAYS": resolve_retention_window()}
+    except Exception:  # pylint: disable=broad-except
+        # resolve_retention_window() issues a real key_value SELECT, so a
+        # failure can leave the request's session in a failed-transaction
+        # state. Swallowing the error without rolling back would make the
+        # *next* unrelated query in this request fail with
+        # PendingRollbackError, attributing the fault to whatever ran after
+        # rather than to this lookup.
+        db.session.rollback()  # pylint: disable=consider-using-transaction
+        logger.warning(
+            "Could not resolve the soft-delete retention window for the client "
+            "bootstrap; the delete modal will omit the recovery window.",
+            exc_info=True,
+        )
+        return {}
+
+
+def _notification_methods() -> list[ReportRecipientType]:
+    """Expose configured delivery methods without deployment credentials."""
+    methods = [ReportRecipientType.EMAIL, ReportRecipientType.WEBHOOK]
+    if app.config.get("SLACK_API_TOKEN"):
+        methods = [
+            ReportRecipientType.EMAIL,
+            ReportRecipientType.SLACK,
+            ReportRecipientType.SLACKV2,
+            ReportRecipientType.WEBHOOK,
+        ]
+    if configured_teams() is not None:
+        methods.append(ReportRecipientType.TEAMS)
+    return methods
 
 
 @cache_manager.cache.memoize(timeout=60)
@@ -509,19 +639,13 @@ def cached_common_bootstrap_data(  # pylint: disable=unused-argument
 
     # should not expose API TOKEN to frontend
     frontend_config = {k: _get_frontend_config_value(k) for k in FRONTEND_CONF_KEYS}
+    frontend_config["EXCEL_EXPORT_STORAGE_CONFIGURED"] = (
+        is_background_export_available()
+    )
 
-    if app.config.get("SLACK_API_TOKEN"):
-        frontend_config["ALERT_REPORTS_NOTIFICATION_METHODS"] = [
-            ReportRecipientType.EMAIL,
-            ReportRecipientType.SLACK,
-            ReportRecipientType.SLACKV2,
-            ReportRecipientType.WEBHOOK,
-        ]
-    else:
-        frontend_config["ALERT_REPORTS_NOTIFICATION_METHODS"] = [
-            ReportRecipientType.EMAIL,
-            ReportRecipientType.WEBHOOK,
-        ]
+    frontend_config.update(_soft_delete_conf())
+
+    frontend_config["ALERT_REPORTS_NOTIFICATION_METHODS"] = _notification_methods()
 
     # verify client has google sheets installed
     available_specs = get_available_engine_specs()
@@ -558,6 +682,7 @@ def cached_common_bootstrap_data(  # pylint: disable=unused-argument
         frontend_config["RECAPTCHA_PUBLIC_KEY"] = recaptcha_public_key
 
     frontend_config["AUTH_TYPE"] = auth_type
+    frontend_config["PASSWORD_RECOVERY_ENABLED"] = password_recovery.is_enabled()
     if auth_type == AUTH_OAUTH:
         oauth_providers = []
         for provider in appbuilder.sm.oauth_providers:
@@ -593,6 +718,7 @@ def cached_common_bootstrap_data(  # pylint: disable=unused-argument
         "extra_categorical_color_schemes": app.config[
             "EXTRA_CATEGORICAL_COLOR_SCHEMES"
         ],
+        "extra_theme_tokens": app.config["EXTRA_THEME_TOKENS"],
         "menu_data": menu_data(g.user),
         "pdf_compression_level": app.config["PDF_COMPRESSION_LEVEL"],
         "user_subject_id": _get_user_subject_id(user_id),
@@ -605,28 +731,76 @@ def cached_common_bootstrap_data(  # pylint: disable=unused-argument
     return bootstrap_data
 
 
-def common_bootstrap_payload() -> dict[str, Any]:
+def common_bootstrap_payload(gate_realtime: bool = True) -> dict[str, Any]:
+    """
+    Common bootstrap data for the current user and locale.
+
+    :param gate_realtime: report ``WEBSOCKET_ENABLE`` only when the current user
+        holds the realtime permission. Pages rendered before their principal is
+        known (the embedded shell, whose guest authenticates afterwards) pass
+        ``False`` to carry the configured value; the ticket endpoint then decides
+        whether that principal gets a socket.
+    """
     locale = get_locale()
     # Convert locale to string for proper cache key hashing
     locale_str = str(locale) if locale else None
     payload = dict(cached_common_bootstrap_data(utils.get_user_id(), locale_str))
-    # Inject the Jed language pack outside the per-user memoize so the cached
-    # payload stays small and the pack is shared across users for the same
-    # locale. The frontend uses it to configure the translator synchronously,
-    # before any code-split chunk evaluates a module-level `const X = t('...')`
-    # (upstream issue #35330).
-    language = payload.get("locale")
-    if language and language != "en":
-        # Respect a pack already provided via COMMON_BOOTSTRAP_OVERRIDES_FUNC
-        # (the workaround in #35330 does exactly that), otherwise load the
-        # shared one. `get_language_pack` returns the empty English pack on a
-        # miss, which is the right result (English) when no translation file
-        # exists.
-        pack = payload.get("language_pack") or get_language_pack(language)
-    else:
-        pack = None
-    payload["language_pack"] = pack
+    frontend_config = payload.get("conf")
+    if (
+        gate_realtime
+        and isinstance(frontend_config, dict)
+        and frontend_config.get("WEBSOCKET_ENABLE")
+    ):
+        payload["conf"] = {
+            **frontend_config,
+            "WEBSOCKET_ENABLE": can_access_realtime_notifications(),
+        }
+    # The language pack itself is NOT embedded in the payload: spa.html loads
+    # it through the content-addressed /language_pack/<lang>/<version>/script.js
+    # tag before the entry bundle, keeping HTML small while still configuring
+    # the translator synchronously (upstream issue #35330). A pack provided via
+    # COMMON_BOOTSTRAP_OVERRIDES_FUNC (the historical workaround) is respected
+    # and takes precedence over the script tag.
+    payload.setdefault("language_pack", None)
     return payload
+
+
+def get_language_pack_template_context(common: dict[str, Any]) -> dict[str, Any]:
+    """Template vars controlling how spa.html delivers the language pack.
+
+    ``common`` is the already-built common bootstrap payload for the request
+    (passed in rather than re-derived, so callers that assembled or mocked
+    their own payload stay consistent with what the template sees).
+
+    Three mutually exclusive outcomes:
+    - English (or no locale): no script tag, nothing to stash.
+    - Operator supplied a pack via COMMON_BOOTSTRAP_OVERRIDES_FUNC: no script
+      tag; spa.html stashes the bootstrap pack on window instead.
+    - Otherwise: emit the content-addressed script URL so the browser can
+      cache the pack as immutable and cache-bust on translation changes.
+    """
+    language = common.get("locale")
+    if not language or language == "en":
+        return {"language_pack_src": None, "language_pack_inline": False}
+    # Truthiness (not `is not None`) is intentional: an empty `{}` override
+    # is not a usable pack (the JS-side stash treats `{}` as truthy and would
+    # crash the translator), so it falls through to the versioned script tag
+    # like "no override" would.
+    if common.get("language_pack"):
+        return {"language_pack_src": None, "language_pack_inline": True}
+    version = get_language_pack_version(language)
+    return {
+        "language_pack_src": (
+            url_for(
+                "Superset.language_pack_script",
+                lang=language,
+                version=version,
+            )
+            if version
+            else None
+        ),
+        "language_pack_inline": False,
+    }
 
 
 def get_spa_payload(extra_data: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -667,6 +841,20 @@ def _ensure_static_assets_prefix(url_or_path: str) -> str:
         return url_or_path
 
     return f"{normalized_prefix}{url_or_path}"
+
+
+def _svg_to_data_uri(svg: str | None) -> str | None:
+    """Encode SVG markup as a base64 data URI, or ``None`` if no SVG is given.
+
+    A malformed theme (hand-edited config or a stale database row) could
+    supply a truthy non-string value here; treat that as absent rather than
+    raising, since raising would 500 every SPA render.
+    """
+    if not isinstance(svg, str) or not svg:
+        return None
+    return "data:image/svg+xml;base64," + base64.b64encode(svg.encode("utf-8")).decode(
+        "ascii"
+    )
 
 
 def get_spa_template_context(
@@ -738,6 +926,10 @@ def get_spa_template_context(
         # No custom URL either, use default SVG
         spinner_svg = get_default_spinner_svg()
 
+    # Serve the spinner as an <img> data URI (see spa.html). SVG loaded via <img>
+    # can't execute scripts, so rendering doesn't depend on sanitize_svg_content.
+    spinner_svg_data_uri = _svg_to_data_uri(spinner_svg)
+
     # Determine default title using the (potentially updated) brandAppName
     default_title = theme_tokens.get("brandAppName", "Superset")
 
@@ -752,8 +944,9 @@ def get_spa_template_context(
         ),
         "theme_tokens": theme_tokens,
         "dark_theme_bg": dark_theme_bg,
-        "spinner_svg": spinner_svg,
+        "spinner_svg_data_uri": spinner_svg_data_uri,
         "default_title": default_title,
+        **get_language_pack_template_context(payload.get("common") or {}),
         **template_kwargs,
     }
 

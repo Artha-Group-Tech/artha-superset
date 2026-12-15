@@ -99,8 +99,6 @@ const ExcelSpecificFields = [
 
 const ColumnarSpecificFields: string[] = [];
 
-const NonNullFields = ['rows_to_read', 'index_column'];
-
 const AllSpecificFields = [
   ...CSVSpecificFields,
   ...ExcelSpecificFields,
@@ -209,6 +207,15 @@ const SwitchContainer = ({
     {children}
   </StyledSwitchContainer>
 );
+
+const UploadDataModalTitle: FC<{ type: UploadType }> = ({ type }) => {
+  const uploadTitles = {
+    csv: t('CSV upload'),
+    excel: t('Excel upload'),
+    columnar: t('Columnar upload'),
+  };
+  return <ModalTitleWithIcon title={uploadTitles[type] || t('Upload')} />;
+};
 
 const UploadDataModal: FunctionComponent<UploadDataModalProps> = ({
   addDangerToast,
@@ -439,10 +446,11 @@ const UploadDataModal: FunctionComponent<UploadDataModalProps> = ({
   const appendFormData = (formData: FormData, data: Record<string, any>) => {
     const allFieldsNotInType = getAllFieldsNotInType();
     Object.entries(data).forEach(([key, value]) => {
-      if (!(
-        allFieldsNotInType.includes(key) ||
-        (NonNullFields.includes(key) && (value === undefined || value === null))
-      )) {
+      if (
+        !allFieldsNotInType.includes(key) &&
+        value !== undefined &&
+        value !== null
+      ) {
         formData.append(key, value);
       }
     });
@@ -585,17 +593,6 @@ const UploadDataModal: FunctionComponent<UploadDataModalProps> = ({
     return Promise.resolve();
   };
 
-  const uploadTitles = {
-    csv: t('CSV upload'),
-    excel: t('Excel upload'),
-    columnar: t('Columnar upload'),
-  };
-
-  const UploadTitle: FC = () => {
-    const title = uploadTitles[type] || t('Upload');
-    return <ModalTitleWithIcon title={title} />;
-  };
-
   return (
     <Modal
       css={(theme: SupersetTheme) => [
@@ -612,7 +609,7 @@ const UploadDataModal: FunctionComponent<UploadDataModalProps> = ({
       primaryButtonName={t('Upload')}
       centered
       show={show}
-      title={<UploadTitle />}
+      title={<UploadDataModalTitle type={type} />}
     >
       <Form
         form={form}

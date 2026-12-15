@@ -38,9 +38,9 @@ from superset.mcp_service.chart.schemas import (
     DeleteChartRequest,
     DeleteChartResponse,
 )
-from superset.mcp_service.utils import (
-    escape_llm_context_delimiters,
-    sanitize_for_llm_context,
+from superset.mcp_service.utils.tool_errors import (
+    internal_error_response,
+    report_tool_error,
 )
 
 logger = logging.getLogger(__name__)
@@ -73,6 +73,8 @@ def _routes_to_soft_delete() -> bool:
         title="Delete chart",
         readOnlyHint=False,
         destructiveHint=True,
+        idempotentHint=False,
+        openWorldHint=False,
     ),
 )
 async def delete_chart(
@@ -110,16 +112,16 @@ async def delete_chart(
             error_type="LookupFailed",
         )
     if not chart:
-        safe_id = escape_llm_context_delimiters(str(request.identifier)[:200])
+        display_id = str(request.identifier)[:200]
         msg = (
-            f"No chart found with identifier: {safe_id}. "
+            f"No chart found with identifier: {display_id}. "
             "Use list_charts to get valid chart IDs."
         )
         return DeleteChartResponse(success=False, error=msg, error_type="NotFound")
 
     chart_id = chart.id
-    # Chart names are user-controlled; wrap before composing response text.
-    chart_name = sanitize_for_llm_context(chart.slice_name, field_path=("slice_name",))
+    # Chart names are user-controlled and must remain exact in response text.
+    chart_name = chart.slice_name
 
     # The try/except sits inside log_context so failed attempts (forbidden,
     # reports-exist, db errors) are recorded in the audit log too — the
@@ -172,15 +174,7 @@ async def delete_chart(
             return DeleteChartResponse(success=False, error=msg, error_type="NotFound")
         except (CommandException, SQLAlchemyError, ValueError) as ex:
             _rollback()
-            await ctx.error("Chart delete failed: %s: %s" % (type(ex).__name__, ex))
-            # Raw SQLAlchemy text can leak SQL or connection details; command
-            # and validation messages are user-facing by design.
-            if isinstance(ex, SQLAlchemyError):
-                client_error = "Chart delete failed due to a database error."
-            else:
-                client_error = f"Chart delete failed: {ex}"
-            return DeleteChartResponse(
-                success=False,
-                error=client_error,
-                error_type=type(ex).__name__,
+            await report_tool_error(ctx, "Chart delete failed", ex, chart_id=chart_id)
+            return internal_error_response(
+                DeleteChartResponse, "Chart delete failed", ex, log=False, success=False
             )

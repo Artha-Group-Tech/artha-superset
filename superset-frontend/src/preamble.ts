@@ -27,7 +27,8 @@ import setupDashboardComponents from './setup/setupDashboardComponents';
 import { User } from './types/bootstrapTypes';
 import getBootstrapData, { applicationRoot } from './utils/getBootstrapData';
 import { makeUrl } from './utils/navigationUtils';
-import './hooks/useLocale';
+import { toDayjsLocale } from './hooks/useLocale';
+import { clearSavedDashboardFilters } from './dashboard/util/dashboardFilterPersistence';
 
 // Import dayjs plugin types for global TypeScript support
 import 'dayjs/plugin/utc';
@@ -53,6 +54,15 @@ export default function initPreamble(): Promise<void> {
 
     // Grab initial bootstrap data
     const bootstrapData = getBootstrapData();
+
+    // Saved dashboard filter selections belong to the user who made them.
+    // Drop any that don't belong to the signed-in user (all of them on the
+    // login page), so they don't outlive a logout that skipped the menu's
+    // logout handler. Embedded dashboards run as a guest on the same origin
+    // and must not touch the signed-in user's selections.
+    if (!bootstrapData.embedded) {
+      clearSavedDashboardFilters(bootstrapData.user?.userId);
+    }
     const lang = bootstrapData.common.locale || 'en';
 
     setupFormatters(
@@ -64,13 +74,22 @@ export default function initPreamble(): Promise<void> {
     // Setup SupersetClient early so we can fetch language pack
     setupClient({ appRoot: applicationRoot() });
 
+    // Initialize feature flags before the first await below. Not every
+    // entry point awaits initPreamble() before importing plugins (see
+    // webpack.config.js's addPreamble()), and plugin modules can call
+    // isFeatureEnabled() during import, which would see stale/missing
+    // flags if this ran after the language-pack fetch instead. See #37310.
+    initFeatureFlags(bootstrapData.common.feature_flags);
+
     // Load language pack before rendering.
-    // Prefer the bootstrap-injected pack (stashed on window by the inline
-    // script in spa.html, sourced from common.language_pack) so
-    // module-level `const X = t('...')` calls in code-split chunks all
-    // see a configured translator. Fall back to the async fetch only
-    // when the bootstrap payload didn't carry the pack (e.g. embedded
-    // or a legacy entry that doesn't extend spa.html). See issue #35330.
+    // Prefer the pack already on hand: either an operator-supplied
+    // common.language_pack (COMMON_BOOTSTRAP_OVERRIDES_FUNC) or the
+    // window global set by the versioned script tag spa.html loads
+    // before this bundle. Either way, module-level `const X = t('...')`
+    // calls in code-split chunks all see a configured translator. Fall
+    // back to the async fetch only when neither is present (e.g. the
+    // script tag failed to load, or a legacy entry that doesn't extend
+    // spa.html). See issue #35330.
     if (lang !== 'en') {
       const bootstrapPack =
         (bootstrapData.common as { language_pack?: LanguagePack })
@@ -80,7 +99,7 @@ export default function initPreamble(): Promise<void> {
           : undefined);
       if (bootstrapPack) {
         configure({ languagePack: bootstrapPack });
-        dayjs.locale(lang);
+        dayjs.locale(toDayjsLocale(lang));
       } else {
         const abortController = new AbortController();
         const timeoutId = window.setTimeout(() => {
@@ -100,7 +119,7 @@ export default function initPreamble(): Promise<void> {
           if (typeof window !== 'undefined') {
             window.__SUPERSET_LANGUAGE_PACK__ = json as LanguagePack;
           }
-          dayjs.locale(lang);
+          dayjs.locale(toDayjsLocale(lang));
         } catch (err) {
           logging.warn(
             'Failed to fetch language pack, falling back to default.',
@@ -113,9 +132,6 @@ export default function initPreamble(): Promise<void> {
         }
       }
     }
-
-    // Continue with rest of setup
-    initFeatureFlags(bootstrapData.common.feature_flags);
 
     setupColors(
       bootstrapData.common.extra_categorical_color_schemes,

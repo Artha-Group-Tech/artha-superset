@@ -5,12 +5,13 @@ sidebar_position: 4
 version: 1
 ---
 
-import useBaseUrl from "@docusaurus/useBaseUrl";
+import useBaseUrl from '@docusaurus/useBaseUrl';
 
 # Installing Superset from PyPI
 
-<img src={useBaseUrl("/img/pypi.png" )} width="150" />
-<br /><br />
+<img src={useBaseUrl('/img/pypi.png')} width="150" />
+<br />
+<br />
 
 This page describes how to install Superset using the `apache_superset` package [published on PyPI](https://pypi.org/project/apache_superset/).
 
@@ -52,6 +53,14 @@ Also, on CentOS, you may need to upgrade pip for the install to work:
 
 ```bash
 pip3 install --upgrade pip
+```
+
+**SLES and openSUSE**
+
+Install the following packages using the `zypper` package manager:
+
+```bash
+sudo zypper install gcc gcc-c++ libffi-devel python3-devel python3-pip python3-wheel libopenssl-devel cyrus-sasl-devel openldap2-devel
 ```
 
 **Mac OS X**
@@ -125,7 +134,22 @@ First, start by installing `apache_superset`:
 pip install apache_superset
 ```
 
+When installing from a source checkout instead of PyPI, first build the frontend
+assets, which a checkout does not include:
+`(cd superset-frontend && npm ci && npm run build)`. Then install the core package
+from the same checkout together with Superset. From the repository root, run:
+
+```bash
+python -m pip install ./superset-core .
+```
+
+This keeps the application's core APIs and dependency requirements aligned with
+the source revision. The published core package may belong to a different release.
+For an editable development installation, see the
+[development setup](/developer-docs/contributing/development-setup#flask-server).
+
 Then, define mandatory configurations, SECRET_KEY and FLASK_APP:
+
 ```bash
 export SUPERSET_SECRET_KEY=YOUR-SECRET-KEY # For production use, make sure this is a strong key, for example generated using `openssl rand -base64 42`. See https://superset.apache.org/admin-docs/configuration/configuring-superset#specifying-a-secret_key
 export FLASK_APP=superset

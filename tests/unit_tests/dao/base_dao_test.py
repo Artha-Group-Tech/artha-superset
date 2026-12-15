@@ -19,11 +19,11 @@
 Unit tests for BaseDAO functionality using mocks and no database operations.
 """
 
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 from sqlalchemy import Boolean, Column, Integer, String
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import OperationalError, SQLAlchemyError, StatementError
 from sqlalchemy.orm import declarative_base
 from superset_core.common.models import CoreModel
 
@@ -258,6 +258,197 @@ def test_find_by_ids_none_id_column():
         results = TestDAO.find_by_ids([1, 2, 3])
 
         assert results == []
+
+
+def _make_operational_error() -> OperationalError:
+    """Build an OperationalError resembling a transient connection drop."""
+    return OperationalError(
+        "SELECT 1",
+        {},
+        Exception("SSL connection has been closed unexpectedly"),
+    )
+
+
+def test_find_by_ids_operational_error_propagates():
+    """A transient OperationalError from query.all() must propagate as itself,
+    not be masked as a 400 DAOFindFailedError ("record doesn't exist")."""
+
+    with (
+        patch("superset.daos.base.db") as mock_db,
+        patch("superset.daos.base.getattr") as mock_getattr,
+    ):
+        mock_session = Mock()
+        mock_db.session = mock_session
+
+        mock_id_col = Mock()
+        mock_id_col.in_.return_value = Mock()
+        mock_getattr.return_value = mock_id_col
+
+        mock_query = Mock()
+        mock_session.query.return_value = mock_query
+        mock_query.filter.return_value = mock_query
+        mock_query.all.side_effect = _make_operational_error()
+
+        with pytest.raises(OperationalError):
+            TestDAO.find_by_ids([1, 2])
+
+
+def test_convert_value_for_column_rejects_non_numeric_string_for_int_column():
+    """A non-numeric string id (e.g. the JS literal "undefined" sent by a
+    buggy client) must be rejected instead of being passed through to the
+    database, where it would raise a DataError."""
+
+    int_column = Column("id", Integer)
+
+    assert TestDAO._convert_value_for_column(int_column, "undefined") is None
+    assert TestDAO._convert_value_for_column(int_column, "not-a-number") is None
+    assert TestDAO._convert_value_for_column(int_column, "1_0") is None
+    assert TestDAO._convert_value_for_column(int_column, "10") == 10
+
+
+def test_convert_value_for_column_accepts_numeric_string_for_int_column():
+    """A numeric string id should still be converted to an int so it can be
+    used in an equality/IN filter against an integer column."""
+
+    int_column = Column("id", Integer)
+
+    assert TestDAO._convert_value_for_column(int_column, "42") == 42
+
+
+def test_convert_value_for_column_passes_through_int_for_int_column():
+    int_column = Column("id", Integer)
+
+    assert TestDAO._convert_value_for_column(int_column, 42) == 42
+
+
+def test_find_by_ids_filters_out_non_numeric_string_ids():
+    """find_by_ids should drop ids like "undefined" before querying rather
+    than letting them reach the database, returning an empty list (which
+    callers map to a clean 404/NotFound instead of a 500)."""
+
+    with patch("superset.daos.base.getattr") as mock_getattr:
+        mock_getattr.return_value = Column("id", Integer)
+
+        results = TestDAO.find_by_ids(["undefined"])
+
+        assert results == []
+
+
+def test_find_by_id_or_uuid_operational_error_propagates():
+    """find_by_id_or_uuid catches StatementError to absorb coercion errors;
+    an OperationalError (a StatementError subclass) must still propagate."""
+
+    with (
+        patch("superset.daos.base.db") as mock_db,
+        patch("superset.daos.base.getattr") as mock_getattr,
+    ):
+        mock_session = Mock()
+        mock_db.session = mock_session
+        mock_getattr.return_value = Mock()
+
+        mock_query = Mock()
+        mock_session.query.return_value = mock_query
+        mock_query.filter.return_value = mock_query
+        mock_query.one_or_none.side_effect = _make_operational_error()
+
+        with pytest.raises(OperationalError):
+            TestDAO.find_by_id_or_uuid("1")
+
+
+def test_find_by_id_or_uuid_statement_error_still_returns_none():
+    """A genuine coercion StatementError is still absorbed as None (unchanged)."""
+
+    with (
+        patch("superset.daos.base.db") as mock_db,
+        patch("superset.daos.base.getattr") as mock_getattr,
+    ):
+        mock_session = Mock()
+        mock_db.session = mock_session
+        mock_getattr.return_value = Mock()
+
+        mock_query = Mock()
+        mock_session.query.return_value = mock_query
+        mock_query.filter.return_value = mock_query
+        mock_query.one_or_none.side_effect = StatementError(
+            "invalid input", "SELECT 1", {}, Exception("coercion")
+        )
+
+        assert TestDAO.find_by_id_or_uuid("not-a-uuid") is None
+
+
+def test_find_by_id_or_uuid_non_decimal_digit_treated_as_uuid():
+    """A string like "²" (superscript 2) is Unicode "digit" but not
+    "decimal": str.isdigit() is True for it, yet int() rejects it. Must be
+    routed to the uuid branch instead of crashing on int(model_id_or_uuid)."""
+
+    with (
+        patch("superset.daos.base.db") as mock_db,
+        patch("superset.daos.base.getattr") as mock_getattr,
+    ):
+        mock_session = Mock()
+        mock_db.session = mock_session
+        id_column, uuid_column = MagicMock(), MagicMock()
+        id_filter, uuid_filter = Mock(name="id_filter"), Mock(name="uuid_filter")
+        id_column.__eq__.return_value = id_filter
+        uuid_column.__eq__.return_value = uuid_filter
+        mock_getattr.side_effect = [id_column, uuid_column]
+
+        mock_query = Mock()
+        mock_session.query.return_value = mock_query
+        mock_query.filter.return_value = mock_query
+        mock_query.one_or_none.return_value = None
+
+        TestDAO.find_by_id_or_uuid("²")
+
+        mock_query.filter.assert_called_once_with(uuid_filter)
+
+
+def test_find_by_column_operational_error_propagates():
+    """_find_by_column catches StatementError to absorb coercion errors;
+    an OperationalError (a StatementError subclass) must still propagate."""
+
+    with (
+        patch("superset.daos.base.db") as mock_db,
+        patch("superset.daos.base.getattr") as mock_getattr,
+        patch("superset.daos.base.hasattr", return_value=True),
+        patch.object(TestDAO, "_apply_base_filter", side_effect=lambda q, *a, **k: q),
+        patch.object(TestDAO, "_convert_value_for_column", return_value="value"),
+    ):
+        mock_session = Mock()
+        mock_db.session = mock_session
+        mock_getattr.return_value = Mock()
+
+        mock_query = Mock()
+        mock_session.query.return_value = mock_query
+        mock_query.filter.return_value = mock_query
+        mock_query.one_or_none.side_effect = _make_operational_error()
+
+        with pytest.raises(OperationalError):
+            TestDAO._find_by_column("name", "test")
+
+
+def test_find_by_column_statement_error_still_returns_none():
+    """A genuine coercion StatementError is still absorbed as None (unchanged)."""
+
+    with (
+        patch("superset.daos.base.db") as mock_db,
+        patch("superset.daos.base.getattr") as mock_getattr,
+        patch("superset.daos.base.hasattr", return_value=True),
+        patch.object(TestDAO, "_apply_base_filter", side_effect=lambda q, *a, **k: q),
+        patch.object(TestDAO, "_convert_value_for_column", return_value="value"),
+    ):
+        mock_session = Mock()
+        mock_db.session = mock_session
+        mock_getattr.return_value = Mock()
+
+        mock_query = Mock()
+        mock_session.query.return_value = mock_query
+        mock_query.filter.return_value = mock_query
+        mock_query.one_or_none.side_effect = StatementError(
+            "invalid input", "SELECT 1", {}, Exception("coercion")
+        )
+
+        assert TestDAO._find_by_column("name", "test") is None
 
 
 def _list_with_page_size(page_size: int) -> Mock:

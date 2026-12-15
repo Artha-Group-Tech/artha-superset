@@ -20,6 +20,30 @@
 import { Page, FrameLocator, Locator, expect } from '@playwright/test';
 import { EMBEDDED } from '../utils/constants';
 
+/** What the SDK sends to observeDashboardLoad (mirrors the SDK's DashboardLoadState). */
+export interface DashboardLoadState {
+  status: 'loading' | 'ready' | 'partial' | 'failed';
+  totalCharts: number;
+  loadedCharts: number;
+  failedCharts: number;
+}
+
+/** What the SDK sends to observeChartFailure (mirrors the SDK's ChartFailure). */
+export interface ChartFailure {
+  chartId: number;
+  chartName: string;
+  errorMessage: string;
+}
+
+/** Globals the test app sets up for load events (see embedded-app/index.html). */
+type LoadEventsWindow = {
+  __loadEvents?: DashboardLoadState[];
+  __chartFailures?: ChartFailure[];
+  __embeddedDashboard?: {
+    getDashboardLoadState: () => Promise<DashboardLoadState>;
+  };
+};
+
 /**
  * Page object for the embedded dashboard test app.
  *
@@ -63,6 +87,8 @@ export class EmbeddedPage {
     hideTitle?: boolean;
     hideTab?: boolean;
     hideChartControls?: boolean;
+    emitLoadEvents?: boolean;
+    hideFilters?: boolean;
     debug?: boolean;
   }): Promise<void> {
     const searchParams = new URLSearchParams({
@@ -72,6 +98,8 @@ export class EmbeddedPage {
     if (params.hideTitle) searchParams.set('hideTitle', 'true');
     if (params.hideTab) searchParams.set('hideTab', 'true');
     if (params.hideChartControls) searchParams.set('hideChartControls', 'true');
+    if (params.emitLoadEvents) searchParams.set('emitLoadEvents', 'true');
+    if (params.hideFilters) searchParams.set('hideFilters', 'true');
     if (params.debug) searchParams.set('debug', 'true');
 
     await this.page.goto(`${params.appUrl}/?${searchParams.toString()}`);
@@ -103,16 +131,40 @@ export class EmbeddedPage {
   /**
    * Wait for dashboard content to render inside the iframe.
    * Looks for the grid-container which indicates charts are loading/loaded.
+   *
+   * Races the grid against the test app's `#error` box so an embed failure
+   * surfaces its message immediately, instead of blindly timing out on the
+   * grid selector and hiding the real reason.
    */
   async waitForDashboardContent(options?: { timeout?: number }): Promise<void> {
-    const frame = this.iframe;
-    await frame
+    const timeout = options?.timeout ?? EMBEDDED.DASHBOARD_RENDER;
+    const grid = this.iframe
       .locator('.grid-container, [data-test="grid-container"]')
-      .first()
-      .waitFor({
-        state: 'visible',
-        timeout: options?.timeout ?? EMBEDDED.DASHBOARD_RENDER,
-      });
+      .first();
+    const errorBox = this.page.locator(EmbeddedPage.SELECTORS.ERROR);
+
+    const ready = grid
+      .waitFor({ state: 'visible', timeout })
+      .then(() => 'ready' as const)
+      .catch(() => 'gridTimeout' as const);
+    const failed = errorBox
+      .waitFor({ state: 'visible', timeout })
+      .then(() => 'error' as const)
+      .catch(() => 'errorTimeout' as const);
+
+    const outcome = await Promise.race([ready, failed]);
+    if (outcome === 'ready') return;
+    if (outcome === 'error') {
+      const message = (await errorBox.textContent())?.trim() || 'unknown error';
+      throw new Error(`Embedded dashboard failed to render: ${message}`);
+    }
+    const status = (
+      await this.page.locator(EmbeddedPage.SELECTORS.STATUS).textContent()
+    )?.trim();
+    throw new Error(
+      `Embedded dashboard did not render within ${timeout}ms ` +
+        `(status: ${status ?? 'unknown'})`,
+    );
   }
 
   /**
@@ -158,6 +210,36 @@ export class EmbeddedPage {
       (await this.page.locator(EmbeddedPage.SELECTORS.STATUS).textContent()) ??
       ''
     );
+  }
+
+  /**
+   * Load states the host received through observeDashboardLoad, oldest first.
+   */
+  async getLoadEvents(): Promise<DashboardLoadState[]> {
+    return this.page.evaluate(
+      () => (window as unknown as LoadEventsWindow).__loadEvents ?? [],
+    );
+  }
+
+  /**
+   * Chart failures the host received through observeChartFailure.
+   */
+  async getChartFailures(): Promise<ChartFailure[]> {
+    return this.page.evaluate(
+      () => (window as unknown as LoadEventsWindow).__chartFailures ?? [],
+    );
+  }
+
+  /**
+   * Ask the embedded dashboard for its load state through the SDK.
+   */
+  async getDashboardLoadState(): Promise<DashboardLoadState> {
+    return this.page.evaluate(() => {
+      const dashboard = (window as unknown as LoadEventsWindow)
+        .__embeddedDashboard;
+      if (!dashboard) throw new Error('Dashboard has not been embedded yet');
+      return dashboard.getDashboardLoadState();
+    });
   }
 
   /**

@@ -18,11 +18,13 @@
  */
 /* eslint camelcase: 0 */
 import {
+  useRef,
   ChangeEvent,
   FormEvent,
   useState,
   useEffect,
   useCallback,
+  useId,
   useMemo,
 } from 'react';
 import { Dispatch } from 'redux';
@@ -52,10 +54,7 @@ import { css, styled, useTheme } from '@apache-superset/core/theme';
 import { Alert } from '@apache-superset/core/components';
 import { Radio } from '@superset-ui/core/components/Radio';
 import { GRID_COLUMN_COUNT } from 'src/dashboard/util/constants';
-import {
-  canUserEditDashboard,
-  isUserAdmin,
-} from 'src/dashboard/util/permissionUtils';
+import { canUserEditDashboard } from 'src/dashboard/util/permissionUtils';
 import { setSaveChartModalVisibility } from 'src/explore/actions/saveModalActions';
 import {
   SaveActionType,
@@ -68,7 +67,7 @@ import {
   updateChartState,
 } from 'src/dashboard/actions/dashboardState';
 import { Dashboard } from 'src/types/Dashboard';
-import getBootstrapData from 'src/utils/getBootstrapData';
+import { canOverwriteSlice as canOverwriteSliceFor } from 'src/explore/exploreUtils/canOverwriteSlice';
 import { TabNode, TabTreeNode } from '../types';
 import { CHART_WIDTH, CHART_HEIGHT } from 'src/dashboard/constants';
 
@@ -197,6 +196,7 @@ interface SaveModalProps {
   sliceName?: string;
   slice?: Record<string, any>;
   can_overwrite?: boolean;
+  can_add?: boolean;
   datasource?: Record<string, any>;
   dashboardId: '' | number | null;
   isVisible: boolean;
@@ -219,6 +219,7 @@ const SaveModal = ({
   sliceName = '',
   slice,
   can_overwrite,
+  can_add,
   datasource,
   dashboardId: dashboardIdProp,
   isVisible,
@@ -227,39 +228,15 @@ const SaveModal = ({
   const dispatch = useDispatch();
   const history = useHistory();
   const theme = useTheme();
+  const chartNameErrorId = useId();
+  const dashboardNameErrorId = useId();
 
-  const isCurrentUserOwner = useCallback((): boolean => {
-    const userId = user?.userId;
-    if (userId === undefined) {
-      return false;
-    }
-    // The Slice type declares `owners` as `number[]`, but the explore
-    // bootstrap payload can carry owners as API `Owner` objects (`{ id }`)
-    // instead, so normalize to the numeric id before comparing.
-    return Boolean(
-      slice?.owners?.some((owner: number | { id?: number }) =>
-        typeof owner === 'number' ? owner === userId : owner?.id === userId,
-      ),
-    );
-  }, [slice, user]);
-
-  const canOverwriteSlice = useCallback((): boolean => {
-    const userSubjects = getBootstrapData()?.common?.user_subjects ?? [];
-    const canEditSlice = Boolean(
-      slice?.editors?.some((editor: { id: number } | number) =>
-        userSubjects.includes(typeof editor === 'number' ? editor : editor.id),
-      ),
-    );
-
-    return (
-      !!slice &&
-      (can_overwrite ||
-        isUserAdmin(user) ||
-        canEditSlice ||
-        isCurrentUserOwner()) &&
-      !slice?.is_managed_externally
-    );
-  }, [can_overwrite, slice, user, isCurrentUserOwner]);
+  const canOverwriteSlice = useCallback(
+    (): boolean =>
+      Boolean(can_add) &&
+      canOverwriteSliceFor({ slice, user, canOverwrite: can_overwrite }),
+    [can_add, can_overwrite, slice, user],
+  );
 
   const [newSliceName, setNewSliceName] = useState<string | undefined>(
     sliceName,
@@ -276,11 +253,22 @@ const SaveModal = ({
   const [selectedTab, setSelectedTab] = useState<
     { label: string; value: string | number } | undefined
   >(undefined);
+  // Keep late dashboard and tab lookups from overwriting a user's selection.
+  const dashboardSelectionVersion = useRef(0);
 
   const isNewDashboard = useCallback(
     (): boolean => typeof dashboard?.value === 'string',
     [dashboard?.value],
   );
+
+  const hasChartName = Boolean(newSliceName?.trim());
+  const hasBlankChartName = Boolean(newSliceName) && !hasChartName;
+  const hasBlankNewDashboardName = isNewDashboard() && !dashboard?.label.trim();
+  const isSaveDisabled =
+    isLoading ||
+    !hasChartName ||
+    hasBlankNewDashboardName ||
+    (datasource?.type !== DatasourceType.Table && !datasetName);
 
   const loadDashboard = useCallback(async (id: number) => {
     const response = await SupersetClient.get({
@@ -291,10 +279,14 @@ const SaveModal = ({
 
   const loadTabs = useCallback(
     async (dashboardId: number) => {
+      const selectionVersion = dashboardSelectionVersion.current;
       try {
         const response = await SupersetClient.get({
           endpoint: `/api/v1/dashboard/${dashboardId}/tabs`,
         });
+        if (selectionVersion !== dashboardSelectionVersion.current) {
+          return [];
+        }
 
         const { result } = response.json;
         if (!result || !Array.isArray(result.tab_tree)) {
@@ -339,7 +331,7 @@ const SaveModal = ({
           setTabsData(tabsDataWithOutOfTab);
           setSelectedTab({ value: 'OUT_OF_TAB', label: 'Out of tab' });
         } else if (treeData.length > 0) {
-          const firstTab = treeData[0];
+          const [firstTab] = treeData;
           setTabsData(treeData);
           setSelectedTab({ value: firstTab.value, label: firstTab.title });
         } else {
@@ -349,7 +341,9 @@ const SaveModal = ({
         return treeData;
       } catch (error) {
         logging.error('Error loading tabs:', error);
-        setTabsData([]);
+        if (selectionVersion === dashboardSelectionVersion.current) {
+          setTabsData([]);
+        }
         return [];
       }
     },
@@ -358,9 +352,9 @@ const SaveModal = ({
 
   useEffect(() => {
     const initializeDashboard = async () => {
+      let lastDashboard: string | null = null;
       let dashboardId = dashboardIdProp;
       if (!dashboardId) {
-        let lastDashboard = null;
         try {
           lastDashboard = sessionStorage.getItem(SK_DASHBOARD_ID);
         } catch (error) {
@@ -371,17 +365,37 @@ const SaveModal = ({
       if (dashboardId) {
         try {
           const result = (await loadDashboard(dashboardId)) as Dashboard;
-          if (canUserEditDashboard(result, user)) {
+          if (
+            dashboardSelectionVersion.current === 0 &&
+            canUserEditDashboard(result, user) &&
+            !result.is_managed_externally
+          ) {
             setDashboard({ label: result.dashboard_title, value: result.id });
             await loadTabs(dashboardId);
           }
         } catch (error) {
-          logging.warn(error);
-          addDangerToast(
-            t('An error occurred while loading dashboard information.'),
-          );
+          if (
+            lastDashboard === null ||
+            !(error instanceof Response && error.status === 404)
+          ) {
+            logging.warn(error);
+            addDangerToast(
+              t('An error occurred while loading dashboard information.'),
+            );
+            return;
+          }
+
+          try {
+            if (sessionStorage.getItem(SK_DASHBOARD_ID) === lastDashboard) {
+              sessionStorage.removeItem(SK_DASHBOARD_ID);
+            }
+          } catch {
+            // A storage failure should not prevent dashboard fallback.
+          }
+          dashboardId = null;
         }
-      } else {
+      }
+      if (!dashboardId) {
         const metadataDashboards = metadata?.dashboards;
         if (metadataDashboards?.length) {
           // Fallback: the chart is already on one or more dashboards (from Explore API
@@ -392,12 +406,16 @@ const SaveModal = ({
             for (const { id } of metadataDashboards) {
               // eslint-disable-next-line no-await-in-loop
               const result = await loadDashboard(id).catch(() => null);
-              if (result && canUserEditDashboard(result, user)) {
+              if (
+                result &&
+                canUserEditDashboard(result, user) &&
+                !result.is_managed_externally
+              ) {
                 editable = result as Dashboard;
                 break;
               }
             }
-            if (editable) {
+            if (editable && dashboardSelectionVersion.current === 0) {
               setDashboard({
                 label: editable.dashboard_title,
                 value: editable.id,
@@ -437,6 +455,7 @@ const SaveModal = ({
 
   const onDashboardChange = useCallback(
     async (value: SelectValue) => {
+      dashboardSelectionVersion.current += 1;
       // AsyncSelect's onChange is typed with the broad antd SelectValue, but
       // this Select is single-mode with labeled options, so the runtime value
       // is either a { label, value } object or null/undefined when cleared.
@@ -487,6 +506,10 @@ const SaveModal = ({
 
   const saveOrOverwrite = useCallback(
     async (gotodash: boolean) => {
+      if (isSaveDisabled || (gotodash && !dashboard)) {
+        return;
+      }
+
       setIsLoading(true);
       const tableState = form_data?.table_state;
       const sliceId = slice?.slice_id;
@@ -503,6 +526,17 @@ const SaveModal = ({
       };
 
       try {
+        // Persist the form data before any datasource conversion. Saving a
+        // Query as a dataset rewrites form_data through changeDatasource, so
+        // re-applying this render's Query-backed copy afterwards would undo
+        // that conversion right before createSlice reads the store, making
+        // the chart API receive datasource_type="query". Dashboard assignment
+        // does not travel through form_data -- create/updateSlice receive it
+        // as an explicit argument.
+        const formData = form_data || {};
+        delete formData.url_params;
+        actions.setFormData({ ...formData });
+
         if (datasource?.type === DatasourceType.Query) {
           const { schema, sql, database } = datasource;
           const { templateParams } = datasource;
@@ -521,9 +555,6 @@ const SaveModal = ({
         if (slice && action === 'overwrite') {
           sliceDashboards = await actions.getSliceDashboards(slice);
         }
-
-        const formData = form_data || {};
-        delete formData.url_params;
 
         let dashboardResult: DashboardGetResponse | null = null;
         let selectedTabId: string | undefined;
@@ -545,7 +576,6 @@ const SaveModal = ({
             sliceDashboards = sliceDashboards.includes(dashboardResult.id)
               ? sliceDashboards
               : [...sliceDashboards, dashboardResult.id];
-            formData.dashboards = sliceDashboards;
             if (
               action === ChartStatusType.saveas &&
               selectedTab?.value !== 'OUT_OF_TAB'
@@ -554,9 +584,6 @@ const SaveModal = ({
             }
           }
         }
-
-        // Sets the form data
-        actions.setFormData({ ...formData });
 
         //  Update or create slice
         let value: { id: number };
@@ -636,6 +663,7 @@ const SaveModal = ({
       }
     },
     [
+      isSaveDisabled,
       form_data,
       slice,
       dispatch,
@@ -670,6 +698,11 @@ const SaveModal = ({
             col: 'id',
             opr: 'is_editable',
             value: true,
+          },
+          {
+            col: 'is_managed_externally',
+            opr: 'eq',
+            value: false,
           },
         ],
         page,
@@ -725,6 +758,10 @@ const SaveModal = ({
   );
 
   const info = useMemo(() => {
+    if (hasBlankNewDashboardName) {
+      return null;
+    }
+
     const newDashboard = isNewDashboard();
     let chartWillBeCreated = false;
     if (slice && (action !== 'overwrite' || !canOverwriteSlice())) {
@@ -740,7 +777,13 @@ const SaveModal = ({
       return t('A new dashboard will be created.');
     }
     return null;
-  }, [isNewDashboard, slice, action, canOverwriteSlice]);
+  }, [
+    hasBlankNewDashboardName,
+    isNewDashboard,
+    slice,
+    action,
+    canOverwriteSlice,
+  ]);
 
   const renderSaveChartModal = () => (
     <Form data-test="save-modal-body" layout="vertical">
@@ -761,9 +804,11 @@ const SaveModal = ({
                 ? t(
                     "This chart is managed externally and can't be overwritten in Superset.",
                   )
-                : t(
-                    'Must be a chart editor to overwrite this chart. Save as a new chart instead.',
-                  )}
+                : !can_add
+                  ? t('You do not have permission to edit this chart')
+                  : t(
+                      'Must be a chart editor to overwrite this chart. Save as a new chart instead.',
+                    )}
             </Typography.Text>
           </div>
         )}
@@ -777,8 +822,21 @@ const SaveModal = ({
         </Radio>
       </FormItem>
       <Divider />
-      <FormItem label={t('Chart name')} required>
+      <FormItem
+        label={t('Chart name')}
+        required
+        validateStatus={hasBlankChartName ? 'error' : undefined}
+        help={
+          hasBlankChartName ? (
+            <span id={chartNameErrorId} role="alert">
+              {t('Chart name is required')}
+            </span>
+          ) : undefined
+        }
+      >
         <Input
+          aria-invalid={hasBlankChartName || undefined}
+          aria-describedby={hasBlankChartName ? chartNameErrorId : undefined}
           name="new_slice_name"
           type="text"
           placeholder={t('Name')}
@@ -814,11 +872,24 @@ const SaveModal = ({
       <FormItem
         label={t('Add to dashboard')}
         data-test="save-chart-modal-select-dashboard-form"
+        validateStatus={hasBlankNewDashboardName ? 'error' : undefined}
+        help={
+          hasBlankNewDashboardName ? (
+            <span id={dashboardNameErrorId} role="alert">
+              {t('You must pick a name for the new dashboard')}
+            </span>
+          ) : undefined
+        }
       >
         <AsyncSelect
           allowClear
           allowNewOptions
+          caseSensitiveNewOptionMatching={false}
           ariaLabel={t('Select a dashboard')}
+          aria-invalid={hasBlankNewDashboardName || undefined}
+          aria-describedby={
+            hasBlankNewDashboardName ? dashboardNameErrorId : undefined
+          }
           options={loadDashboards}
           onChange={onDashboardChange}
           value={dashboard}
@@ -878,12 +949,7 @@ const SaveModal = ({
       <Button
         id="btn_modal_save_goto_dash"
         buttonSize="small"
-        disabled={
-          isLoading ||
-          !newSliceName ||
-          !dashboard ||
-          (datasource?.type !== DatasourceType.Table && !datasetName)
-        }
+        disabled={isSaveDisabled || !dashboard}
         onClick={() => saveOrOverwrite(true)}
       >
         {t('Save & go to dashboard')}
@@ -893,11 +959,7 @@ const SaveModal = ({
         buttonSize="small"
         buttonStyle="primary"
         onClick={() => saveOrOverwrite(false)}
-        disabled={
-          isLoading ||
-          !newSliceName ||
-          (datasource?.type !== DatasourceType.Table && !datasetName)
-        }
+        disabled={isSaveDisabled}
         data-test="btn-modal-save"
       >
         {t('Save')}
@@ -932,6 +994,7 @@ interface StateProps {
   datasource: any;
   slice: any;
   can_overwrite: boolean;
+  can_add: boolean;
   user: UserWithPermissionsAndRoles;
   dashboards: any;
   alert: any;
@@ -948,6 +1011,7 @@ function mapStateToProps({
     datasource: explore.datasource,
     slice: explore.slice,
     can_overwrite: explore.can_overwrite,
+    can_add: explore.can_add,
     user,
     dashboards: saveModal.dashboards,
     alert: saveModal.saveModalAlert,

@@ -38,7 +38,7 @@ from flask_appbuilder.models.filters import BaseFilter
 from flask_appbuilder.models.sqla.interface import SQLAInterface
 from pydantic import BaseModel, Field
 from sqlalchemy import asc, cast, desc, false, or_, Text
-from sqlalchemy.exc import SQLAlchemyError, StatementError
+from sqlalchemy.exc import OperationalError, SQLAlchemyError, StatementError
 from sqlalchemy.ext.hybrid import hybrid_property
 from sqlalchemy.inspection import inspect
 from sqlalchemy.orm import ColumnProperty, joinedload, Query, RelationshipProperty
@@ -207,6 +207,10 @@ class BaseDAO(CoreBaseDAO[T], Generic[T]):
     """
     Child classes can register base filtering to be applied to all filter methods
     """
+    force_fetch: ClassVar[bool] = False
+    """
+    Child classes can force ORM fetch helpers to refresh already-loaded rows.
+    """
     id_column_name: ClassVar[str] = "id"
     uuid_column_name: ClassVar[str] = "uuid"
 
@@ -226,17 +230,29 @@ class BaseDAO(CoreBaseDAO[T], Generic[T]):
         )[0]
 
     @classmethod
+    def _query(cls, force_fetch: bool | None = None) -> Query:
+        """
+        Return a model query, optionally refreshing identity-map instances.
+        """
+        query = db.session.query(cls.model_cls)
+        should_force_fetch = cls.force_fetch if force_fetch is None else force_fetch
+        if should_force_fetch:
+            query = query.populate_existing()
+        return query
+
+    @classmethod
     def find_by_id_or_uuid(
         cls,
         model_id_or_uuid: str,
         skip_base_filter: bool = False,
         *,
         skip_visibility_filter: bool = False,
+        force_fetch: bool | None = None,
     ) -> T | None:
         """
         Find a model by id or uuid, if defined applies `base_filter`
         """
-        query = db.session.query(cls.model_cls)
+        query = cls._query(force_fetch)
         if skip_visibility_filter:
             query = query.execution_options(
                 **{SKIP_VISIBILITY_FILTER_CLASSES: {cls.model_cls}}
@@ -249,12 +265,17 @@ class BaseDAO(CoreBaseDAO[T], Generic[T]):
         id_column = getattr(cls.model_cls, cls.id_column_name)
         uuid_column = getattr(cls.model_cls, cls.uuid_column_name)
 
-        if model_id_or_uuid.isdigit():
+        if model_id_or_uuid.isdecimal():
             filter = id_column == int(model_id_or_uuid)
         else:
             filter = uuid_column == model_id_or_uuid
         try:
             return query.filter(filter).one_or_none()
+        except OperationalError:
+            # A transient connection-level failure (e.g. the server dropping the
+            # connection mid-query) surfaces as OperationalError, a StatementError
+            # subclass. Let it propagate instead of masking it as a "not found".
+            raise
         except StatementError:
             # can happen if neither uuid nor int is passed
             return None
@@ -295,6 +316,17 @@ class BaseDAO(CoreBaseDAO[T], Generic[T]):
                     return uuid_lib.UUID(value)
                 except (ValueError, AttributeError):
                     return None
+        if (
+            hasattr(column.type, "python_type")
+            and column.type.python_type is int
+            and isinstance(value, str)
+        ):
+            # Reject non-numeric strings (e.g. the JS literal "undefined" sent
+            # by a buggy client) before they reach the database, where they'd
+            # raise a DataError/InvalidTextRepresentation instead of cleanly
+            # resolving to "not found".
+            # isdecimal() (not bare int()) so "1_0" isn't coerced to 10.
+            return int(value) if value.isdecimal() else None
         return value
 
     @classmethod
@@ -306,6 +338,7 @@ class BaseDAO(CoreBaseDAO[T], Generic[T]):
         query_options: list[Any] | None = None,
         *,
         skip_visibility_filter: bool = False,
+        force_fetch: bool | None = None,
     ) -> T | None:
         """
         Private method to find a model by any column value.
@@ -317,11 +350,12 @@ class BaseDAO(CoreBaseDAO[T], Generic[T]):
             skip_visibility_filter: Whether to skip the soft-delete visibility filter
             query_options: SQLAlchemy query options (e.g., joinedload,
                 subqueryload) to apply to the query for eager loading
+            force_fetch: Whether to refresh already-loaded identity-map instances
 
         Returns:
             Model instance or None if not found
         """
-        query = db.session.query(cls.model_cls)
+        query = cls._query(force_fetch)
         if skip_visibility_filter:
             query = query.execution_options(
                 **{SKIP_VISIBILITY_FILTER_CLASSES: {cls.model_cls}}
@@ -341,6 +375,11 @@ class BaseDAO(CoreBaseDAO[T], Generic[T]):
 
         try:
             return query.filter(column == converted_value).one_or_none()
+        except OperationalError:
+            # A transient connection-level failure (e.g. the server dropping the
+            # connection mid-query) surfaces as OperationalError, a StatementError
+            # subclass. Let it propagate instead of masking it as a "not found".
+            raise
         except StatementError:
             # can happen if int is passed instead of a string or similar
             return None
@@ -354,6 +393,7 @@ class BaseDAO(CoreBaseDAO[T], Generic[T]):
         query_options: list[Any] | None = None,
         *,
         skip_visibility_filter: bool = False,
+        force_fetch: bool | None = None,
     ) -> T | None:
         """
         Find a model by ID using specified or default ID column.
@@ -366,6 +406,7 @@ class BaseDAO(CoreBaseDAO[T], Generic[T]):
                 subqueryload) to apply to the query for eager loading
             skip_visibility_filter: Keyword-only. Whether to skip the
                 soft-delete visibility filter
+            force_fetch: Whether to refresh already-loaded identity-map instances
 
         Returns:
             Model instance or None if not found
@@ -377,6 +418,7 @@ class BaseDAO(CoreBaseDAO[T], Generic[T]):
             skip_base_filter,
             query_options,
             skip_visibility_filter=skip_visibility_filter,
+            force_fetch=force_fetch,
         )
 
     @classmethod
@@ -387,6 +429,7 @@ class BaseDAO(CoreBaseDAO[T], Generic[T]):
         id_column: str | None = None,
         *,
         skip_visibility_filter: bool = False,
+        force_fetch: bool | None = None,
     ) -> list[T]:
         """
         Find a List of models by a list of ids, if defined applies `base_filter`
@@ -397,6 +440,7 @@ class BaseDAO(CoreBaseDAO[T], Generic[T]):
                          (defaults to id_column_name)
         :param skip_visibility_filter: Keyword-only. If true, skip the
             soft-delete visibility filter so soft-deleted rows are returned
+        :param force_fetch: Whether to refresh already-loaded identity-map instances
         """
         column = id_column or cls.id_column_name
         id_col = getattr(cls.model_cls, column, None)
@@ -423,7 +467,7 @@ class BaseDAO(CoreBaseDAO[T], Generic[T]):
         if not converted_ids:
             return []
 
-        query = db.session.query(cls.model_cls)
+        query = cls._query(force_fetch)
         if skip_visibility_filter:
             query = query.execution_options(
                 **{SKIP_VISIBILITY_FILTER_CLASSES: {cls.model_cls}}
@@ -433,6 +477,11 @@ class BaseDAO(CoreBaseDAO[T], Generic[T]):
 
         try:
             results = query.all()
+        except OperationalError:
+            # A transient connection-level failure (e.g. the server dropping the
+            # connection mid-query) surfaces as OperationalError. Let it propagate
+            # as a 5xx instead of masking it as a 400 "record doesn't exist".
+            raise
         except SQLAlchemyError as ex:
             model_name = cls.model_cls.__name__ if cls.model_cls else "Unknown"
             raise DAOFindFailedError(
@@ -442,22 +491,28 @@ class BaseDAO(CoreBaseDAO[T], Generic[T]):
         return results
 
     @classmethod
-    def find_all(cls, skip_base_filter: bool = False) -> list[T]:
+    def find_all(
+        cls, skip_base_filter: bool = False, *, force_fetch: bool | None = None
+    ) -> list[T]:
         """
         Get all that fit the `base_filter`
         """
-        query = db.session.query(cls.model_cls)
+        query = cls._query(force_fetch)
         query = cls._apply_base_filter(query, skip_base_filter)
         return query.all()
 
     @classmethod
     def find_one_or_none(
-        cls, skip_base_filter: bool = False, **filter_by: Any
+        cls,
+        skip_base_filter: bool = False,
+        *,
+        force_fetch: bool | None = None,
+        **filter_by: Any,
     ) -> T | None:
         """
         Get the first that fit the `base_filter`
         """
-        query = db.session.query(cls.model_cls)
+        query = cls._query(force_fetch)
         query = cls._apply_base_filter(query, skip_base_filter)
         return query.filter_by(**filter_by).one_or_none()
 
@@ -670,10 +725,21 @@ class BaseDAO(CoreBaseDAO[T], Generic[T]):
                 f"found {len(pk_cols)} columns."
             )
         related_pk = pk_cols[0]
-        if operator_enum == ColumnOperatorEnum.eq:
-            return query.filter(column.any(related_pk == value))
-        if operator_enum == ColumnOperatorEnum.ne:
-            # "no related row has id == value"
+        if operator_enum in (ColumnOperatorEnum.eq, ColumnOperatorEnum.ne):
+            # `value` must be scalar for both eq and ne: a list/tuple would
+            # silently compile to `related_pk == [...]` (or `!= [...]`),
+            # which behaves unpredictably across backends instead of
+            # failing fast. Use `in`/`nin` to match multiple related ids.
+            if isinstance(value, (list, tuple)):
+                counterpart = "in" if operator_enum == ColumnOperatorEnum.eq else "nin"
+                raise ValueError(
+                    f"Operator '{operator_enum.value}' on relationship "
+                    f"column '{col_name}' requires a scalar value, got "
+                    f"{type(value).__name__}. Use '{counterpart}' to match "
+                    f"multiple related ids."
+                )
+            if operator_enum == ColumnOperatorEnum.eq:
+                return query.filter(column.any(related_pk == value))
             return query.filter(~column.any(related_pk == value))
         if operator_enum == ColumnOperatorEnum.in_:
             values = value if isinstance(value, (list, tuple)) else [value]
@@ -828,11 +894,16 @@ class BaseDAO(CoreBaseDAO[T], Generic[T]):
         search_columns: Optional[List[str]] = None,
         custom_filters: Optional[Dict[str, BaseFilter]] = None,
         columns: Optional[List[str]] = None,
+        with_count: bool = True,
     ) -> Tuple[List[Any], int]:
         """
         Generic list method for filtered, sorted, and paginated results.
         If columns is specified, returns a list of tuples (one per row),
         otherwise returns model instances.
+
+        When ``with_count`` is False the total-count query is skipped and the
+        returned count is -1; callers that paginate by keyset or lookahead
+        can use this to avoid a second statement per page.
         """
         data_model = SQLAInterface(cls.model_cls, db.session)
 
@@ -888,7 +959,7 @@ class BaseDAO(CoreBaseDAO[T], Generic[T]):
 
         # Count before adding relationship joins to avoid inflated counts
         # with one-to-many or many-to-many relationships
-        total_count = query.count()
+        total_count = query.count() if with_count else -1
 
         # Add relationship joins after counting
         if relationship_loads:
@@ -901,7 +972,6 @@ class BaseDAO(CoreBaseDAO[T], Generic[T]):
                 query = query.order_by(desc(column))
             else:
                 query = query.order_by(asc(column))
-        page = page
         # Clamp the page size to a sane range: at least 1, and no larger than
         # the configured upper bound, to keep result sets bounded.
         # Normalize the configured maximum to a positive integer so that a

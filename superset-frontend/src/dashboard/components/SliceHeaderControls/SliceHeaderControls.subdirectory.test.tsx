@@ -16,7 +16,12 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import { render, screen, userEvent } from 'spec/helpers/testing-library';
+import {
+  fireEvent,
+  render,
+  screen,
+  userEvent,
+} from 'spec/helpers/testing-library';
 import { VizType } from '@superset-ui/core';
 import mockState from 'spec/fixtures/mockState';
 import SliceHeaderControls, { SliceHeaderControlsProps } from '.';
@@ -128,45 +133,43 @@ const renderControls = (): void => {
   });
 };
 
-describe('SliceHeaderControls — Cmd-click "Edit chart" under subdirectory deployment', () => {
-  let openSpy: jest.SpyInstance;
+let openSpy: jest.SpyInstance;
 
-  beforeEach(() => {
-    mockApplicationRoot.mockReturnValue('');
-    openSpy = jest.spyOn(window, 'open').mockImplementation(() => null);
-  });
+beforeEach(() => {
+  mockApplicationRoot.mockReturnValue('');
+  openSpy = jest.spyOn(window, 'open').mockImplementation(() => null);
+});
 
-  afterEach(() => {
-    openSpy.mockRestore();
-  });
+afterEach(() => {
+  openSpy.mockRestore();
+});
 
-  test('opens the unprefixed exploreUrl when application root is empty', async () => {
-    mockApplicationRoot.mockReturnValue('');
-    renderControls();
+test('opens the unprefixed exploreUrl when application root is empty', async () => {
+  mockApplicationRoot.mockReturnValue('');
+  renderControls();
 
-    userEvent.click(screen.getByRole('button', { name: 'More Options' }));
-    const editChart = await screen.findByText('Edit chart');
-    userEvent.click(editChart, { metaKey: true });
+  await userEvent.click(screen.getByRole('button', { name: 'More Options' }));
+  const editChart = await screen.findByText('Edit chart');
+  fireEvent.click(editChart, { metaKey: true });
 
-    expect(openSpy).toHaveBeenCalledWith(
-      '/explore/?dashboard_page_id=abc&slice_id=371',
-      '_blank',
-      'noopener noreferrer',
-    );
-  });
+  expect(openSpy).toHaveBeenCalledWith(
+    '/explore/?dashboard_page_id=abc&slice_id=371',
+    '_blank',
+    'noopener noreferrer',
+  );
+});
 
-  test('opens the prefixed exploreUrl when deployed under a subdirectory', async () => {
-    mockApplicationRoot.mockReturnValue('/superset');
-    renderControls();
+test('opens the prefixed exploreUrl when deployed under a subdirectory', async () => {
+  mockApplicationRoot.mockReturnValue('/superset');
+  renderControls();
 
-    userEvent.click(screen.getByRole('button', { name: 'More Options' }));
-    const editChart = await screen.findByText('Edit chart');
-    userEvent.click(editChart, { metaKey: true });
+  await userEvent.click(screen.getByRole('button', { name: 'More Options' }));
+  const editChart = await screen.findByText('Edit chart');
+  fireEvent.click(editChart, { metaKey: true });
 
-    expect(openSpy).toHaveBeenCalledWith(
-      '/superset/explore/?dashboard_page_id=abc&slice_id=371',
-      '_blank',
-      'noopener noreferrer',
-    );
-  });
+  expect(openSpy).toHaveBeenCalledWith(
+    '/superset/explore/?dashboard_page_id=abc&slice_id=371',
+    '_blank',
+    'noopener noreferrer',
+  );
 });
