@@ -472,7 +472,8 @@ CMD ["/app/docker/entrypoints/docker-ci.sh"]
 ######################################################################
 FROM lean AS lean-artha
 USER root
-RUN uv pip install .[postgres]
+# fastmcp is required by the `superset mcp run` process (supersetMcp in the Helm chart).
+RUN uv pip install .[postgres,fastmcp]
 RUN uv pip install pymongosql==0.7.4
 # Patch a DocumentDB-incompatibility bug in pymongosql 0.7.4: get_table_names()/
 # get_view_names() call list_collection_names(filter={"type": ...}), but DocumentDB's

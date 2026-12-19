@@ -110,3 +110,30 @@ configOverrides:
     # embedding — Flask-Talisman's default (SAMEORIGIN) would otherwise still block the iframe
     # in browsers that honor it.
     TALISMAN_CONFIG["frame_options"] = None
+
+  # API-key authentication for the MCP server (supersetMcp below). Each MCP request runs as the
+  # Superset user who owns the key, with that user's roles; there is no fixed fallback user.
+  # This config is shared by the web and worker pods, so API-key support (and the "API Keys"
+  # section on the profile page) is enabled on the web app too. Create keys with the MCP scopes
+  # field left empty: a key with scopes selected lists no MCP tools.
+  mcp_auth: |
+    from superset.config import FEATURE_FLAGS
+
+    FAB_API_KEY_ENABLED = True
+    FAB_API_KEY_PREFIXES = ["sst_"]
+    FEATURE_FLAGS["FAB_API_KEY_ENABLED"] = True
+    MCP_API_KEY_ENABLED = True
+    MCP_DEV_USERNAME = None
+
+# MCP server as its own Deployment + ClusterIP Service (superset-mcp:5008), same image and config
+# as the web pod. Not exposed through the ingress: reach it with
+#   kubectl port-forward -n superset svc/superset-mcp 5008:5008
+# Requires fastmcp in the image (lean-artha installs .[postgres,fastmcp]).
+supersetMcp:
+  enabled: true
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      memory: 1Gi
