@@ -24,7 +24,7 @@
 #     -n superset --create-namespace \
 #     -f helm/superset/values-prod.yaml \
 #     --set image.tag=<sha> \
-#     --set database.password="$AURORA_MASTER_PASSWORD" \
+#     --set database.password="$SUPERSET_DB_PASSWORD" \
 #     --set extraSecretEnv.SUPERSET_SECRET_KEY="$SUPERSET_SECRET_KEY_PROD" \
 #     --set extraSecretEnv.GUEST_TOKEN_JWT_SECRET="$GUEST_TOKEN_JWT_SECRET_PROD"
 #
@@ -45,7 +45,9 @@ database:
   # database name so the two environments never share metadata.
   host: artha-prod-aps1-aurora.cluster-c3s00kkeqp20.ap-south-1.rds.amazonaws.com
   port: 5432
-  user: arthaadmin
+  # superset_prod_app owns superset_prod and nothing else (artha-infra environments/prod,
+  # secret artha-prod-aps1-superset-prod-app-pg-config).
+  user: superset_prod_app
   # password: supplied via --set at deploy time — see note above
   name: superset_prod
   ssl:
@@ -55,6 +57,12 @@ database:
 # Keep the bundled Redis subchart, in-cluster — no ElastiCache needed at current scale.
 redis:
   enabled: true
+
+# Provision this Secret in the production namespace before initializing Superset.
+init:
+  adminUser:
+    secretKeys:
+      secretName: superset-admin
 
 ingress:
   enabled: true
