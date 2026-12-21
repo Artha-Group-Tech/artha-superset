@@ -129,13 +129,13 @@ jobs:
       - name: Validate required secrets
         shell: bash
         env:
-          AURORA_MASTER_PASSWORD: ${{ secrets.AURORA_MASTER_PASSWORD_STG }}
+          SUPERSET_DB_PASSWORD: ${{ secrets.SUPERSET_DB_PASSWORD_STG }}
           SUPERSET_SECRET_KEY: ${{ secrets.SUPERSET_SECRET_KEY_STG }}
           GUEST_TOKEN_JWT_SECRET: ${{ secrets.GUEST_TOKEN_JWT_SECRET_STG }}
         run: |
           set -euo pipefail
           missing=()
-          [ -z "${AURORA_MASTER_PASSWORD:-}" ] && missing+=("AURORA_MASTER_PASSWORD_STG")
+          [ -z "${SUPERSET_DB_PASSWORD:-}" ] && missing+=("SUPERSET_DB_PASSWORD_STG")
           [ -z "${SUPERSET_SECRET_KEY:-}" ] && missing+=("SUPERSET_SECRET_KEY_STG")
           [ -z "${GUEST_TOKEN_JWT_SECRET:-}" ] && missing+=("GUEST_TOKEN_JWT_SECRET_STG")
           if [ "${#missing[@]}" -gt 0 ]; then
@@ -144,7 +144,7 @@ jobs:
           fi
       - name: Deploy Superset (Helm)
         env:
-          AURORA_MASTER_PASSWORD: ${{ secrets.AURORA_MASTER_PASSWORD_STG }}
+          SUPERSET_DB_PASSWORD: ${{ secrets.SUPERSET_DB_PASSWORD_STG }}
           SUPERSET_SECRET_KEY: ${{ secrets.SUPERSET_SECRET_KEY_STG }}
           GUEST_TOKEN_JWT_SECRET: ${{ secrets.GUEST_TOKEN_JWT_SECRET_STG }}
         run: |
@@ -152,7 +152,7 @@ jobs:
             -n "$K8S_NAMESPACE" --create-namespace \
             -f helm/superset/values-stg.yaml \
             --set image.tag="${{ github.sha }}" \
-            --set database.password="$AURORA_MASTER_PASSWORD" \
+            --set database.password="$SUPERSET_DB_PASSWORD" \
             --set extraSecretEnv.SUPERSET_SECRET_KEY="$SUPERSET_SECRET_KEY" \
             --set extraSecretEnv.GUEST_TOKEN_JWT_SECRET="$GUEST_TOKEN_JWT_SECRET" \
             --wait --timeout 8m

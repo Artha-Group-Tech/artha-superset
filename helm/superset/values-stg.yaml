@@ -24,7 +24,7 @@
 #     -n superset --create-namespace \
 #     -f helm/superset/values-stg.yaml \
 #     --set image.tag=stg-<sha> \
-#     --set database.password="$AURORA_MASTER_PASSWORD" \
+#     --set database.password="$SUPERSET_DB_PASSWORD" \
 #     --set extraSecretEnv.SUPERSET_SECRET_KEY="$SUPERSET_SECRET_KEY_STG" \
 #     --set extraSecretEnv.GUEST_TOKEN_JWT_SECRET="$GUEST_TOKEN_JWT_SECRET_STG"
 #
@@ -41,10 +41,11 @@ postgresql:
   enabled: false
 
 database:
-  # terraform output aurora_cluster_endpoint (environments/prod)
-  host: artha-prod-aps1-aurora.cluster-c3s00kkeqp20.ap-south-1.rds.amazonaws.com
+  # Staging Aurora (artha-infra environments/stg). Staging Superset holds no production data
+  # or credentials. superset_app owns the superset database and nothing else.
+  host: artha-stg-aps1-aurora.cluster-c3s00kkeqp20.ap-south-1.rds.amazonaws.com
   port: 5432
-  user: arthaadmin
+  user: superset_app
   # password: supplied via --set at deploy time — see note above
   name: superset
   ssl:
@@ -54,6 +55,12 @@ database:
 # Keep the bundled Redis subchart, in-cluster — staging cache/Celery broker, no ElastiCache needed.
 redis:
   enabled: true
+
+# Provision this Secret in the staging namespace before initializing Superset.
+init:
+  adminUser:
+    secretKeys:
+      secretName: superset-admin
 
 ingress:
   enabled: true
